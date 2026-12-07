@@ -34,6 +34,48 @@ std::string wide_to_utf8(std::wstring_view wide) {
     return out;
 }
 
+bool read_file_bytes(const std::filesystem::path& path, std::string& out) {
+    out.clear();
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(hf, &sz) || sz.QuadPart < 0 || sz.QuadPart > 256LL * 1024 * 1024) {
+        CloseHandle(hf);
+        return false;
+    }
+    out.resize(static_cast<std::size_t>(sz.QuadPart));
+    DWORD got = 0;
+    bool ok = out.empty() || (ReadFile(hf, out.data(), static_cast<DWORD>(out.size()), &got, nullptr) && got == out.size());
+    CloseHandle(hf);
+    if (!ok)
+        out.clear();
+    return ok;
+}
+
+bool write_file_bytes(const std::filesystem::path& path, std::string_view data, bool append) {
+    std::error_code ec;
+    if (path.has_parent_path())
+        std::filesystem::create_directories(path.parent_path(), ec);
+    DWORD access = append ? FILE_APPEND_DATA : GENERIC_WRITE;
+    DWORD disp = append ? OPEN_ALWAYS : CREATE_ALWAYS;
+    HANDLE hf = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE)
+        return false;
+    if (append) {
+        LARGE_INTEGER zero{};
+        SetFilePointerEx(hf, zero, nullptr, FILE_END);
+    }
+    DWORD written = 0;
+    bool ok = data.empty() ||
+              (WriteFile(hf, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) && written == data.size());
+    if (ok && !append)
+        FlushFileBuffers(hf);
+    CloseHandle(hf);
+    return ok;
+}
+
 std::string JsonVal::to_display_string() const {
     switch (kind_) {
     case Kind::Null:
@@ -264,7 +306,6 @@ struct Parser {
     }
 
     void skip_ws() {
-        // Strip UTF-8 BOM at start
         if (p == 0 && s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
             static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF) {
             p = 3;

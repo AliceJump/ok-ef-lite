@@ -1,4 +1,4 @@
-"""Extract 100% of ok-end-field schemas, pre-cropped lossless COCO templates, Saira font, i18n, and nav grids into lossless-compressed okef.pak."""
+"""Extract 100% of ok-end-field schemas, solid lossless OEFT COCO templates, Saira font, OCR dict, i18n, and OEFL LZMA1 nav grids into okef.pak."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import io
 import json
+import lzma
 import os
 import shutil
 import struct
@@ -18,9 +19,12 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 PAK_MAGIC = b"OEFK"
 PAK_VERSION = 1
 PAK_FLAG_ZLIB = 1
+PAK_FLAG_LZMA = 2
 
 TASK_GROUP_MAPPING = {
     "BattleTask": "副本",
@@ -94,6 +98,11 @@ def fnv1a64(s: str) -> int:
         h ^= b
         h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return h
+
+
+def _lzma1_pack_prop_and_stream(raw: bytes) -> tuple[int, bytes]:
+    alone = lzma.compress(raw, format=lzma.FORMAT_ALONE, preset=9 | lzma.PRESET_EXTREME)
+    return alone[0], alone[13:]
 
 
 def sanitize_json(obj: Any) -> Any:
@@ -570,41 +579,115 @@ def introspect_repo(skin_root: Path, upstream_root: Path) -> dict[str, Any]:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _encode_png_lossless(crop_rgba) -> bytes:
-    from PIL import Image
+def _encode_plane_adaptive_5filter(plane: np.ndarray) -> bytes:
+    """Losslessly filter an H x W uint8 plane with optimal per-row PNG adaptive 0..4 filter."""
+    h, w = plane.shape
+    p16 = plane.astype(np.int16)
+    out = bytearray(h * (w + 1))
+    prev = np.zeros(w, dtype=np.int16)
+    left = np.empty(w, dtype=np.int16)
+    upleft = np.empty(w, dtype=np.int16)
 
-    orig_rgba = crop_rgba.tobytes()
-    b0 = io.BytesIO()
-    crop_rgba.save(b0, format="PNG", optimize=True, compress_level=9)
-    best = b0.getvalue()
+    for y in range(h):
+        cur = p16[y]
+        left[0] = 0
+        if w > 1:
+            left[1:] = cur[:-1]
+        upleft[0] = 0
+        if w > 1:
+            upleft[1:] = prev[:-1]
 
-    alpha_min, alpha_max = crop_rgba.getextrema()[3]
-    if alpha_min == 255 and alpha_max == 255:
-        rgb = crop_rgba.convert("RGB")
-        b1 = io.BytesIO()
-        rgb.save(b1, format="PNG", optimize=True, compress_level=9)
-        c1 = b1.getvalue()
-        if len(c1) < len(best) and Image.open(io.BytesIO(c1)).convert("RGBA").tobytes() == orig_rgba:
-            best = c1
+        f0 = cur & 0xFF
+        f1 = (cur - left) & 0xFF
+        f2 = (cur - prev) & 0xFF
+        f3 = (cur - ((left + prev) >> 1)) & 0xFF
 
-        cols = rgb.getcolors(maxcolors=256)
-        if cols is not None:
-            uniq_colors = [c[1] for c in cols]
-            color_to_idx = {rgb_val: idx for idx, rgb_val in enumerate(uniq_colors)}
-            pal_img = Image.new("P", rgb.size)
-            flat_pal = []
-            for r_v, g_v, b_v in uniq_colors:
-                flat_pal.extend((r_v, g_v, b_v))
-            flat_pal.extend([0] * (768 - len(flat_pal)))
-            pal_img.putpalette(flat_pal)
-            pal_img.putdata([color_to_idx[px] for px in rgb.getdata()])
-            b2 = io.BytesIO()
-            pal_img.save(b2, format="PNG", optimize=True, compress_level=9)
-            c2 = b2.getvalue()
-            if len(c2) < len(best) and Image.open(io.BytesIO(c2)).convert("RGBA").tobytes() == orig_rgba:
-                best = c2
+        pv = left + prev - upleft
+        pa = np.abs(pv - left)
+        pb = np.abs(pv - prev)
+        pc = np.abs(pv - upleft)
+        paeth_pred = np.where((pa <= pb) & (pa <= pc), left, np.where(pb <= pc, prev, upleft))
+        f4 = (cur - paeth_pred) & 0xFF
 
-    return best
+        cands = (f0, f1, f2, f3, f4)
+        best_ft = 0
+        best_score = 1 << 60
+        for ft, cand in enumerate(cands):
+            sc = int(np.minimum(cand, 256 - cand).sum())
+            if sc < best_score:
+                best_score = sc
+                best_ft = ft
+
+        row_off = y * (w + 1)
+        out[row_off] = best_ft
+        out[row_off + 1 : row_off + 1 + w] = cands[best_ft].astype(np.uint8).tobytes()
+        prev = cur
+
+    return bytes(out)
+
+
+def _encode_oeft_record(crop_rgba) -> bytes:
+    arr = np.asarray(crop_rgba, dtype=np.uint8)
+    h, w, _ = arr.shape
+    r = arr[:, :, 0]
+    g = arr[:, :, 1]
+    b = arr[:, :, 2]
+    a = arr[:, :, 3]
+    has_alpha = bool(a.min() < 255)
+    mode = 1 if has_alpha else 0
+
+    dr = ((r.astype(np.int16) - g.astype(np.int16)) & 0xFF).astype(np.uint8)
+    db = ((b.astype(np.int16) - g.astype(np.int16)) & 0xFF).astype(np.uint8)
+
+    parts = [
+        struct.pack("<HHB", w, h, mode),
+        _encode_plane_adaptive_5filter(g),
+        _encode_plane_adaptive_5filter(dr),
+        _encode_plane_adaptive_5filter(db),
+    ]
+    if has_alpha:
+        parts.append(_encode_plane_adaptive_5filter(a))
+    return b"".join(parts)
+
+
+def _decode_oeft_record_verify(rec: bytes) -> bytes:
+    w, h, mode = struct.unpack_from("<HHB", rec, 0)
+    has_alpha = (mode & 1) != 0
+    num_planes = 4 if has_alpha else 3
+    row_stride = w + 1
+    plane_bytes = h * row_stride
+    assert 5 + num_planes * plane_bytes == len(rec)
+    planes = []
+    for p in range(num_planes):
+        pl = np.zeros((h, w), dtype=np.int16)
+        base = 5 + p * plane_bytes
+        for y in range(h):
+            ft = rec[base + y * row_stride]
+            frow = rec[base + y * row_stride + 1 : base + (y + 1) * row_stride]
+            for x in range(w):
+                a_v = int(pl[y, x - 1]) if x > 0 else 0
+                b_v = int(pl[y - 1, x]) if y > 0 else 0
+                c_v = int(pl[y - 1, x - 1]) if (x > 0 and y > 0) else 0
+                if ft == 0:
+                    pred = 0
+                elif ft == 1:
+                    pred = a_v
+                elif ft == 2:
+                    pred = b_v
+                elif ft == 3:
+                    pred = (a_v + b_v) >> 1
+                else:
+                    pv = a_v + b_v - c_v
+                    pa, pb, pc = abs(pv - a_v), abs(pv - b_v), abs(pv - c_v)
+                    pred = a_v if (pa <= pb and pa <= pc) else (b_v if pb <= pc else c_v)
+                pl[y, x] = (frow[x] + pred) & 0xFF
+        planes.append(pl.astype(np.uint8))
+
+    g = planes[0]
+    r = ((planes[1].astype(np.int16) + g.astype(np.int16)) & 0xFF).astype(np.uint8)
+    b = ((planes[2].astype(np.int16) + g.astype(np.int16)) & 0xFF).astype(np.uint8)
+    a = planes[3] if has_alpha else np.full((h, w), 255, dtype=np.uint8)
+    return np.stack([r, g, b, a], axis=-1).tobytes()
 
 
 def crop_coco_templates(skin_root: Path) -> tuple[dict[str, bytes], dict[str, Any], int, int]:
@@ -619,7 +702,7 @@ def crop_coco_templates(skin_root: Path) -> tuple[dict[str, bytes], dict[str, An
     raw_images_bytes = sum(p.stat().st_size for p in img_dir.glob("*.png"))
 
     loaded_imgs: dict[int, Image.Image] = {}
-    cropped_files: dict[str, bytes] = {}
+    records_by_key: dict[str, bytes] = {}
     meta: dict[str, Any] = {}
 
     for ann in coco.get("annotations", []):
@@ -643,15 +726,17 @@ def crop_coco_templates(skin_root: Path) -> tuple[dict[str, bytes], dict[str, An
         y1 = max(y0 + 1, min(rh, int(round(by + bh))))
 
         crop = im.crop((x0, y0, x1, y1))
-        png_bytes = _encode_png_lossless(crop)
+        rec_bytes = _encode_oeft_record(crop)
+        if _decode_oeft_record_verify(rec_bytes) != crop.tobytes():
+            raise AssertionError(f"Lossless OEFT pixel verification failed on {cat_name}")
 
         key = cat_name
         suffix = 1
-        while f"templates/{key}.png" in cropped_files:
+        while key in records_by_key:
             suffix += 1
             key = f"{cat_name}__v{suffix}"
 
-        cropped_files[f"templates/{key}.png"] = png_bytes
+        records_by_key[key] = rec_bytes
         meta[key] = {
             "category": cat_name,
             "x": x0,
@@ -666,13 +751,26 @@ def crop_coco_templates(skin_root: Path) -> tuple[dict[str, bytes], dict[str, An
     for im in loaded_imgs.values():
         im.close()
 
-    cropped_bytes = sum(len(v) for v in cropped_files.values())
-    return cropped_files, meta, raw_images_bytes, cropped_bytes
+    # Order records alphabetically so grouped variants share LZMA dictionary locality
+    solid_parts: list[bytes] = []
+    out_entries: dict[str, bytes] = {}
+    cur_off = 0
+    for key in sorted(records_by_key):
+        rec = records_by_key[key]
+        out_entries[f"templates/{key}.png"] = struct.pack("<4sII", b"OFS1", cur_off, len(rec))
+        solid_parts.append(rec)
+        cur_off += len(rec)
+
+    raw_solid = b"".join(solid_parts)
+    prop0, stream = _lzma1_pack_prop_and_stream(raw_solid)
+    solid_blob = struct.pack("<4sIB", b"OEFT", len(raw_solid), prop0) + stream
+    out_entries["templates/solid.oeft"] = solid_blob
+
+    packed_tpl_bytes = sum(len(v) for v in out_entries.values())
+    return out_entries, meta, raw_images_bytes, packed_tpl_bytes
 
 
 def pack_nav_grids(skin_root: Path) -> dict[str, bytes]:
-    import numpy as np
-
     nav_dir = skin_root / "assets" / "nav-grid-data" / "navigation"
     out: dict[str, bytes] = {}
     if not nav_dir.is_dir():
@@ -681,7 +779,11 @@ def pack_nav_grids(skin_root: Path) -> dict[str, bytes]:
     for jf in ("levels.json", "links.json", "dataset.json"):
         p = nav_dir / jf
         if p.is_file():
-            out[f"nav/{jf}"] = p.read_bytes()
+            try:
+                jobj = json.loads(p.read_text(encoding="utf-8"))
+                out[f"nav/{jf}"] = json.dumps(jobj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            except Exception:
+                out[f"nav/{jf}"] = p.read_bytes()
 
     for npz_path in sorted(nav_dir.glob("*.grid.npz")):
         try:
@@ -705,8 +807,9 @@ def pack_nav_grids(skin_root: Path) -> dict[str, bytes]:
                 oy = float(z["origin_y"]) if "origin_y" in z else (float(z["origin"][1]) if "origin" in z else 0.0)
                 res = float(z["resolution"]) if "resolution" in z else (float(z["cell_size"]) if "cell_size" in z else 1.0)
                 raw_cells = grid_arr.tobytes()
-                comp_cells = zlib.compress(raw_cells, level=9)
-                header = struct.pack("<4sIIfffII", b"OEFG", w, h, ox, oy, res, len(raw_cells), len(comp_cells))
+                prop0, stream = _lzma1_pack_prop_and_stream(raw_cells)
+                comp_cells = bytes([prop0]) + stream
+                header = struct.pack("<4sIIfffII", b"OEFL", w, h, ox, oy, res, len(raw_cells), len(comp_cells))
                 stem = npz_path.name.replace(".grid.npz", "")
                 out[f"nav/{stem}.efgrid"] = header + comp_cells
         except Exception:
@@ -714,26 +817,55 @@ def pack_nav_grids(skin_root: Path) -> dict[str, bytes]:
     return out
 
 
-def build_pak(entries: dict[str, bytes], out_pak: Path) -> tuple[int, int]:
+def _encode_sidebar_icon_png(icon_path: Path) -> bytes:
+    from PIL import Image
+
+    im = Image.open(icon_path).convert("RGBA")
+    if im.size != (64, 64):
+        im = im.resize((64, 64), Image.Resampling.LANCZOS)
+    b = io.BytesIO()
+    im.save(b, format="PNG", optimize=True, compress_level=9)
+    return b.getvalue()
+
+
+def build_pak(entries: dict[str, bytes], out_pak: Path) -> tuple[int, int, int]:
     sorted_items = sorted(entries.items(), key=lambda kv: fnv1a64(kv[0]))
     buf = bytearray(32)
 
     index_rows = []
     str_table = bytearray()
-    compressed_cnt = 0
+    zlib_cnt = 0
+    lzma_cnt = 0
 
     for vpath, raw in sorted_items:
-        pad = (8 - (len(buf) % 8)) % 8
+        pad = (4 - (len(buf) % 4)) % 4
         if pad:
             buf.extend(b"\x00" * pad)
-        comp = zlib.compress(raw, level=9)
-        if len(comp) + 16 < len(raw):
-            stored = comp
-            flags = PAK_FLAG_ZLIB
-            compressed_cnt += 1
-        else:
-            stored = raw
-            flags = 0
+
+        is_precompressed = (
+            vpath == "templates/solid.oeft"
+            or vpath.endswith(".efgrid")
+            or (len(raw) == 12 and raw[:4] == b"OFS1")
+        )
+
+        stored = raw
+        flags = 0
+        if not is_precompressed and len(raw) >= 48:
+            c_zlib = zlib.compress(raw, level=9)
+            if len(c_zlib) + 8 < len(stored):
+                stored = c_zlib
+                flags = PAK_FLAG_ZLIB
+            prop0, stream = _lzma1_pack_prop_and_stream(raw)
+            c_lzma = bytes([prop0]) + stream
+            if len(c_lzma) + 8 < len(stored):
+                stored = c_lzma
+                flags = PAK_FLAG_LZMA
+
+        if flags == PAK_FLAG_ZLIB:
+            zlib_cnt += 1
+        elif flags == PAK_FLAG_LZMA:
+            lzma_cnt += 1
+
         data_off = len(buf)
         buf.extend(stored)
         crc = binascii.crc32(stored) & 0xFFFFFFFF
@@ -754,13 +886,14 @@ def build_pak(entries: dict[str, bytes], out_pak: Path) -> tuple[int, int]:
     struct.pack_into("<4sIIQQI", buf, 0, PAK_MAGIC, PAK_VERSION, len(index_rows), idx_off, str_off, 0)
     out_pak.parent.mkdir(parents=True, exist_ok=True)
     out_pak.write_bytes(bytes(buf))
-    return len(buf), compressed_cnt
+    return len(buf), zlib_cnt, lzma_cnt
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--skin-root", type=Path, default=Path(r"D:\items\project\github_project\ok-end-field-okscript3-skin"))
     ap.add_argument("--upstream-root", type=Path, default=Path(r"D:\items\project\github_project\ok-end-field"))
+    ap.add_argument("--okap-root", type=Path, default=Path(r"D:\items\project\github_project\ok-ap-lite"))
     ap.add_argument("--out-pak", type=Path, default=Path(r"D:\items\project\github_project\ok-ef-lite\dist\okef.pak"))
     ap.add_argument("--out-audit", type=Path, default=Path(r"D:\items\project\github_project\ok-ef-lite\build\slim_audit.json"))
     args = ap.parse_args()
@@ -774,20 +907,33 @@ def main():
 
     skin_root = args.skin_root.resolve()
     upstream_root = args.upstream_root.resolve()
+    okap_root = args.okap_root.resolve()
 
     manifest = introspect_repo(skin_root, upstream_root)
-    cropped_pngs, tpl_meta, raw_img_bytes, cropped_img_bytes = crop_coco_templates(skin_root)
+    tpl_entries, tpl_meta, raw_img_bytes, packed_tpl_bytes = crop_coco_templates(skin_root)
     nav_entries = pack_nav_grids(skin_root)
 
     pak_entries: dict[str, bytes] = {}
     pak_entries["manifest.json"] = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     pak_entries["templates_meta.json"] = json.dumps(tpl_meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    pak_entries.update(cropped_pngs)
+    pak_entries.update(tpl_entries)
     pak_entries.update(nav_entries)
+
+    icon_src = skin_root / "icons" / "icon.png"
+    if icon_src.is_file():
+        pak_entries["icons/icon.png"] = _encode_sidebar_icon_png(icon_src)
+
+    dict_candidates = [
+        okap_root / "build" / "ocr" / "ppocrv6_dict.txt",
+        skin_root / ".venv" / "Lib" / "site-packages" / "onnxocr" / "models" / "ppocrv5" / "ppocrv5_dict.txt",
+    ]
+    for dc in dict_candidates:
+        if dc.is_file():
+            pak_entries["ocr/ppocrv6_dict.txt"] = dc.read_bytes()
+            break
 
     direct_files = {
         "fonts/Saira.ttf": skin_root / "src" / "gui" / "assets" / "Saira.ttf",
-        "icons/icon.png": skin_root / "icons" / "icon.png",
         "vision/arrow.png": skin_root / "assets" / "arrow.png",
         "vision/dead_marker.png": skin_root / "assets" / "data" / "squad" / "dead_marker.png",
         "ocr/ocr_text_fix.json": skin_root / "assets" / "ocr_fix" / "ocr_text_fix.json",
@@ -804,6 +950,13 @@ def main():
     }
     for vpath, fpath in direct_files.items():
         if fpath.is_file():
+            if fpath.suffix.lower() == ".json":
+                try:
+                    jobj = json.loads(fpath.read_text(encoding="utf-8"))
+                    pak_entries[vpath] = json.dumps(jobj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    continue
+                except Exception:
+                    pass
             pak_entries[vpath] = fpath.read_bytes()
 
     builds_dir = skin_root / "assets" / "data" / "character_builds"
@@ -841,7 +994,7 @@ def main():
         for svg in sorted(icons_dir.glob("*.svg")):
             pak_entries[f"ui/icons/{svg.name}"] = svg.read_bytes()
 
-    pak_size, comp_cnt = build_pak(pak_entries, args.out_pak.resolve())
+    pak_size, zlib_cnt, lzma_cnt = build_pak(pak_entries, args.out_pak.resolve())
 
     for base in (proj_dir, proj_dir / "tools"):
         for stray in ("logs", "configs", "cache"):
@@ -859,7 +1012,9 @@ def main():
     total_cfg_fields = sum(len(t.get("default_config") or {}) for t in manifest["tasks"])
     audit = {
         "pak_size_bytes": pak_size,
-        "pak_zlib_compressed_entries": comp_cnt,
+        "pak_zlib_compressed_entries": zlib_cnt,
+        "pak_lzma_compressed_entries": lzma_cnt,
+        "solid_oeft_bytes": len(pak_entries["templates/solid.oeft"]),
         "manifest_json_bytes": len(pak_entries["manifest.json"]),
         "pak_entry_count": len(pak_entries),
         "onetime_tasks_count": onetime_cnt,
@@ -868,10 +1023,10 @@ def main():
         "total_task_config_fields": total_cfg_fields,
         "failed_introspect": failed_introspect,
         "global_configs_count": len(manifest["global_configs"]),
-        "cropped_templates_count": len(cropped_pngs),
+        "cropped_templates_count": len(tpl_meta),
         "raw_screenshots_bytes": raw_img_bytes,
-        "cropped_templates_bytes": cropped_img_bytes,
-        "template_pruning_ratio_pct": round((1.0 - cropped_img_bytes / max(1, raw_img_bytes)) * 100.0, 2),
+        "cropped_templates_bytes": packed_tpl_bytes,
+        "template_pruning_ratio_pct": round((1.0 - packed_tpl_bytes / max(1, raw_img_bytes)) * 100.0, 2),
         "nav_entries_count": len(nav_entries),
     }
     args.out_audit.parent.mkdir(parents=True, exist_ok=True)

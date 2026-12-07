@@ -1,13 +1,18 @@
 #include "task_engine.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <malloc.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <fstream>
+#include <memory>
 #include <queue>
-#include <sstream>
 
 namespace okef {
 
@@ -20,6 +25,18 @@ std::string now_time_string() {
     char buf[32]{};
     std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
     return buf;
+}
+
+void append_log_line(const std::filesystem::path& path, std::string_view line) noexcept {
+    if (path.empty() || line.empty())
+        return;
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    DWORD written = 0;
+    WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    CloseHandle(h);
 }
 
 std::vector<std::string> split_tokens(std::string_view s, char delim) {
@@ -41,7 +58,7 @@ std::vector<std::string> split_tokens(std::string_view s, char delim) {
 
 #pragma pack(push, 1)
 struct EfGridHeader {
-    char magic[4]; // "OEFG"
+    char magic[4]; // "OEFG" (zlib) or "OEFL" (1-byte prop0 + lzma1)
     std::uint32_t width;
     std::uint32_t height;
     float origin_x;
@@ -52,34 +69,58 @@ struct EfGridHeader {
 };
 #pragma pack(pop)
 
+constexpr int kNavPageShift = 12;
+constexpr int kNavPageSize = 1 << kNavPageShift; // 4096 cells per sparse page (36 KB)
+constexpr int kNavPageMask = kNavPageSize - 1;
+
+struct NavPage {
+    float g[kNavPageSize];
+    int parent[kNavPageSize];
+    std::uint8_t closed[kNavPageSize];
+
+    NavPage() noexcept {
+        std::fill_n(g, kNavPageSize, 1e30f);
+        std::fill_n(parent, kNavPageSize, -1);
+        std::memset(closed, 0, kNavPageSize);
+    }
+};
+
 } // namespace
 
 bool GridNavPlanner::init(const PakArchive& pak) {
+    pak_ = &pak;
     grids_.clear();
     for (std::string_view path : pak.list_paths("nav/")) {
         if (!path.ends_with(".efgrid"))
             continue;
         PakView pv = pak.find(path);
-        if (!pv.valid() || pv.size < sizeof(EfGridHeader))
+        if (!pv.valid() || pv.size < sizeof(EfGridHeader)) {
+            pak.evict_cached(path);
             continue;
+        }
         EfGridHeader hdr{};
         std::memcpy(&hdr, pv.data, sizeof(hdr));
-        if (std::memcmp(hdr.magic, "OEFG", 4) != 0 || hdr.width == 0 || hdr.height == 0)
+        const bool is_zlib = (std::memcmp(hdr.magic, "OEFG", 4) == 0);
+        const bool is_lzma = (std::memcmp(hdr.magic, "OEFL", 4) == 0);
+        const bool valid = (is_zlib || is_lzma) && hdr.width > 0 && hdr.height > 0 &&
+                           (sizeof(EfGridHeader) + hdr.comp_size <= pv.size) &&
+                           (hdr.raw_size >= static_cast<std::uint64_t>(hdr.width) * hdr.height);
+        pak.evict_cached(path);
+        if (!valid)
             continue;
-        if (sizeof(EfGridHeader) + hdr.comp_size > pv.size)
-            continue;
-        GridMap gm;
-        std::string stem(path.substr(4, path.size() - 4 - 7)); // strip "nav/" and ".efgrid"
+
+        GridMapMeta gm;
+        std::string stem(path.substr(4, path.size() - 4 - 7));
         gm.name = stem;
+        gm.pak_path = std::string(path);
         gm.width = static_cast<int>(hdr.width);
         gm.height = static_cast<int>(hdr.height);
         gm.origin_x = hdr.origin_x;
         gm.origin_z = hdr.origin_z;
         gm.cell_size = hdr.resolution > 1e-4f ? hdr.resolution : 1.0f;
-        if (!zlib_decompress(pv.data + sizeof(EfGridHeader), hdr.comp_size, gm.cells, hdr.raw_size))
-            continue;
-        if (gm.cells.size() < static_cast<std::size_t>(gm.width) * gm.height)
-            continue;
+        gm.raw_size = hdr.raw_size;
+        gm.comp_size = hdr.comp_size;
+        gm.is_lzma = is_lzma;
         grids_[stem] = std::move(gm);
     }
     return !grids_.empty();
@@ -87,6 +128,7 @@ bool GridNavPlanner::init(const PakArchive& pak) {
 
 std::vector<std::string> GridNavPlanner::available_maps() const {
     std::vector<std::string> out;
+    out.reserve(grids_.size());
     for (const auto& [k, _] : grids_)
         out.push_back(k);
     std::sort(out.begin(), out.end());
@@ -97,12 +139,16 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
                                         double goal_x, double goal_z, const JsonVal& nav_cfg,
                                         const std::vector<ZiplineNode>& ziplines) const {
     NavPlanResult res;
-    if (grids_.empty()) {
+    if (!pak_ || grids_.empty()) {
         res.message = "未加载任何网格地图资源";
         return res;
     }
 
-    const GridMap* gm = nullptr;
+    struct ScopeTrimGuard {
+        ~ScopeTrimGuard() noexcept { _heapmin(); }
+    } trim_guard;
+
+    const GridMapMeta* gm = nullptr;
     if (!map_id.empty()) {
         auto it = grids_.find(std::string(map_id));
         if (it == grids_.end())
@@ -115,6 +161,27 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
         gm = (it != grids_.end()) ? &it->second : &grids_.begin()->second;
     }
     res.map_id = gm->name;
+
+    PakView pv = pak_->find(gm->pak_path);
+    if (!pv.valid() || pv.size < sizeof(EfGridHeader) + gm->comp_size) {
+        res.message = "地图网格资源读取失败";
+        return res;
+    }
+
+    std::vector<std::uint8_t> cells;
+    bool ok_cells = false;
+    const std::uint8_t* comp_ptr = pv.data + sizeof(EfGridHeader);
+    if (gm->is_lzma) {
+        if (gm->comp_size >= 2)
+            ok_cells = lzma1_decompress(comp_ptr[0], comp_ptr + 1, gm->comp_size - 1u, cells, gm->raw_size);
+    } else {
+        ok_cells = zlib_decompress(comp_ptr, gm->comp_size, cells, gm->raw_size);
+    }
+    pak_->evict_cached(gm->pak_path);
+    if (!ok_cells || cells.size() < static_cast<std::size_t>(gm->width) * gm->height) {
+        res.message = "地图网格解压校验失败";
+        return res;
+    }
 
     const bool allow_unknown = nav_cfg.get("允许穿越未知格").as_bool(false);
     const double risk_cost = std::max(1.0, nav_cfg.get("未知格风险代价").as_number(5.0));
@@ -134,8 +201,7 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
     auto is_passable = [&](int cx, int cz, double& step_mult) -> bool {
         if (cx < 0 || cz < 0 || cx >= gm->width || cz >= gm->height)
             return false;
-        std::uint8_t v = gm->cells[static_cast<std::size_t>(cz) * gm->width + cx];
-        // Convention in nav-grid-data: 1 or 255 = free/walkable, 0 = unknown, 2 = obstacle (handle both 0/1/2 and bitmask)
+        std::uint8_t v = cells[static_cast<std::size_t>(cz) * gm->width + cx];
         if (v == 1 || v == 255) {
             step_mult = 1.0;
             return true;
@@ -150,7 +216,6 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
     auto [sx, sz] = world_to_cell(start_x, start_z);
     auto [gx, gz] = world_to_cell(goal_x, goal_z);
 
-    // Snap start/goal to nearest passable cell within 12 cells if standing on boundary
     auto snap_passable = [&](int& cx, int& cz) {
         double dummy = 1.0;
         if (is_passable(cx, cz, dummy))
@@ -171,9 +236,26 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
     snap_passable(gx, gz);
 
     const int total = gm->width * gm->height;
-    std::vector<float> g_score(static_cast<std::size_t>(total), 1e30f);
-    std::vector<int> parent(static_cast<std::size_t>(total), -1);
-    std::vector<std::uint8_t> closed(static_cast<std::size_t>(total), 0);
+    const std::size_t num_pages = static_cast<std::size_t>((total + kNavPageSize - 1) >> kNavPageShift);
+    std::vector<std::unique_ptr<NavPage>> pages(num_pages);
+    auto page_mut = [&](int idx) -> NavPage& {
+        auto& p = pages[static_cast<std::size_t>(idx >> kNavPageShift)];
+        if (!p)
+            p = std::make_unique<NavPage>();
+        return *p;
+    };
+    auto is_closed = [&](int idx) noexcept -> bool {
+        const auto& p = pages[static_cast<std::size_t>(idx >> kNavPageShift)];
+        return p && p->closed[idx & kNavPageMask] != 0;
+    };
+    auto get_g = [&](int idx) noexcept -> float {
+        const auto& p = pages[static_cast<std::size_t>(idx >> kNavPageShift)];
+        return p ? p->g[idx & kNavPageMask] : 1e30f;
+    };
+    auto get_parent = [&](int idx) noexcept -> int {
+        const auto& p = pages[static_cast<std::size_t>(idx >> kNavPageShift)];
+        return p ? p->parent[idx & kNavPageMask] : -1;
+    };
 
     struct PQItem {
         float f;
@@ -188,10 +270,9 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
         return static_cast<float>(std::hypot(cx - gx, cz - gz) * gm->cell_size);
     };
 
-    g_score[start_idx] = 0.0f;
+    page_mut(start_idx).g[start_idx & kNavPageMask] = 0.0f;
     open.push({heuristic(sx, sz), start_idx});
 
-    // Map zipline anchors onto grid cells if enabled
     std::unordered_map<int, std::vector<int>> zip_edges;
     if (use_zip && !ziplines.empty()) {
         std::vector<std::pair<int, const ZiplineNode*>> valid_z;
@@ -222,9 +303,12 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
     while (!open.empty() && res.expanded_nodes < max_expand) {
         PQItem cur = open.top();
         open.pop();
-        if (closed[cur.idx])
+        NavPage& cpage = page_mut(cur.idx);
+        const int coff = cur.idx & kNavPageMask;
+        if (cpage.closed[coff])
             continue;
-        closed[cur.idx] = 1;
+        cpage.closed[coff] = 1;
+        const float cur_g = cpage.g[coff];
         res.expanded_nodes++;
 
         if (cur.idx == goal_idx) {
@@ -240,34 +324,36 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
             if (!is_passable(nx, nz, mult))
                 continue;
             int nidx = nz * gm->width + nx;
-            if (closed[nidx])
+            if (is_closed(nidx))
                 continue;
-            // Wall clearance soft penalty
             double wall_pen = 0.0;
             double dummy = 1.0;
             if (!is_passable(nx + 1, nz, dummy) || !is_passable(nx - 1, nz, dummy) ||
                 !is_passable(nx, nz + 1, dummy) || !is_passable(nx, nz - 1, dummy)) {
                 wall_pen = 0.75;
             }
-            float tentative = g_score[cur.idx] + static_cast<float>((kStep[dir] * mult + wall_pen) * gm->cell_size);
-            if (tentative < g_score[nidx]) {
-                g_score[nidx] = tentative;
-                parent[nidx] = cur.idx;
+            float tentative = cur_g + static_cast<float>((kStep[dir] * mult + wall_pen) * gm->cell_size);
+            if (tentative < get_g(nidx)) {
+                NavPage& npage = page_mut(nidx);
+                const int noff = nidx & kNavPageMask;
+                npage.g[noff] = tentative;
+                npage.parent[noff] = cur.idx;
                 open.push({tentative + heuristic(nx, nz), nidx});
             }
         }
 
         if (auto zit = zip_edges.find(cur.idx); zit != zip_edges.end()) {
             for (int nidx : zit->second) {
-                if (closed[nidx])
+                if (is_closed(nidx))
                     continue;
                 int nx = nidx % gm->width, nz = nidx / gm->width;
                 float dist_m = static_cast<float>(std::hypot(nx - cx, nz - cz) * gm->cell_size);
-                // Ziplines travel ~3.5x faster than walking
-                float tentative = g_score[cur.idx] + dist_m * 0.28f;
-                if (tentative < g_score[nidx]) {
-                    g_score[nidx] = tentative;
-                    parent[nidx] = cur.idx;
+                float tentative = cur_g + dist_m * 0.28f;
+                if (tentative < get_g(nidx)) {
+                    NavPage& npage = page_mut(nidx);
+                    const int noff = nidx & kNavPageMask;
+                    npage.g[noff] = tentative;
+                    npage.parent[noff] = cur.idx;
                     open.push({tentative + heuristic(nx, nz), nidx});
                 }
             }
@@ -280,12 +366,13 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
     }
 
     std::vector<WorldPoint2D> raw_pts;
-    for (int cur = goal_idx; cur >= 0; cur = parent[cur]) {
+    for (int cur = goal_idx; cur >= 0; cur = get_parent(cur)) {
         int cx = cur % gm->width, cz = cur / gm->width;
         auto [wx, wz] = cell_to_world(cx, cz);
         bool is_zip = false;
-        if (parent[cur] >= 0) {
-            int px = parent[cur] % gm->width, pz = parent[cur] / gm->width;
+        const int par = get_parent(cur);
+        if (par >= 0) {
+            int px = par % gm->width, pz = par / gm->width;
             if (std::abs(cx - px) > 2 || std::abs(cz - pz) > 2)
                 is_zip = true;
         }
@@ -298,7 +385,6 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
     }
     std::reverse(raw_pts.begin(), raw_pts.end());
 
-    // Simplify collinear waypoints within simplify_tol
     if (!raw_pts.empty()) {
         res.waypoints.push_back(raw_pts.front());
         for (std::size_t i = 1; i + 1 < raw_pts.size(); ++i) {
@@ -320,7 +406,7 @@ NavPlanResult GridNavPlanner::plan_path(std::string_view map_id, double start_x,
     }
 
     res.ok = true;
-    res.total_cost_m = g_score[goal_idx];
+    res.total_cost_m = get_g(goal_idx);
     res.message = "规划成功 (" + std::to_string(res.waypoints.size()) + " 航点)";
     return res;
 }
@@ -329,6 +415,7 @@ bool CombatScheduler::init(const PakArchive& pak) {
     char_skills_.clear();
     if (PakView pv = pak.find("data/character_skills_summary.json"); pv.valid()) {
         JsonVal j = JsonVal::parse_or_null(pv.as_string());
+        pak.evict_cached("data/character_skills_summary.json");
         if (j.is_object()) {
             int rank = 0;
             for (const auto& [cid, obj] : j.as_object()) {
@@ -382,7 +469,6 @@ CombatDecisionSnapshot CombatScheduler::decide_next(const CombatHudSnapshot& hud
             seq_cursor_++;
         }
     } else {
-        // Priority: Immediate Link Skill -> Immediate Ult -> Damage-priority / Allowlist Skill -> Basic Attack
         const double min_sp = battle_cfg.get("启动技能点数").as_number(2.0);
         int ready_ult = -1;
         for (int i = 0; i < 4; ++i) {
@@ -453,12 +539,10 @@ bool TaskEngine::init(const std::filesystem::path& app_root, std::string* err) {
     nav_.init(pak_);
     combat_.init(pak_);
 
-    // Seed sample tactical script if scripts folder is empty
     if (list_scripts().empty()) {
         create_sample_script("daily_quick_patrol", nullptr);
     }
 
-    // Load plugins in plugins/*.json
     plugins_.clear();
     for (const auto& de : std::filesystem::directory_iterator(app_root_ / "plugins", ec)) {
         if (de.is_regular_file() && de.path().extension() == L".json") {
@@ -467,9 +551,8 @@ bool TaskEngine::init(const std::filesystem::path& app_root, std::string* err) {
         }
     }
 
-    // Start lightweight background trigger monitor loop
+    // trigger_thread_ is spawned lazily only when the user enables at least one world trigger!
     quit_triggers_.store(false, std::memory_order_release);
-    trigger_thread_ = std::thread(&TaskEngine::trigger_loop, this);
 
     log("INFO", "Engine", "OK-EF Lite 原生战术引擎就绪 · 模板 " + std::to_string(templates_.names().size()) +
                            " 项 · 地图网格 " + std::to_string(nav_.available_maps().size()) + " 张");
@@ -479,15 +562,22 @@ bool TaskEngine::init(const std::filesystem::path& app_root, std::string* err) {
 void TaskEngine::log(std::string_view level, std::string_view src, std::string_view msg) {
     LogEntry entry{now_time_string(), std::string(level), std::string(src), std::string(msg)};
     std::lock_guard<std::mutex> lock(log_mutex_);
-    if (logs_.size() >= 1000)
+    if (logs_.size() >= 250)
         logs_.pop_front();
     logs_.push_back(entry);
 
     if (!log_file_path_.empty()) {
-        std::ofstream ofs(log_file_path_, std::ios::app | std::ios::binary);
-        if (ofs) {
-            ofs << entry.timestamp << " [" << entry.level << "] " << entry.source << ": " << entry.message << "\n";
-        }
+        std::string line;
+        line.reserve(entry.timestamp.size() + entry.level.size() + entry.source.size() + entry.message.size() + 8);
+        line += entry.timestamp;
+        line += " [";
+        line += entry.level;
+        line += "] ";
+        line += entry.source;
+        line += ": ";
+        line += entry.message;
+        line.push_back('\n');
+        append_log_line(log_file_path_, line);
     }
 }
 
@@ -619,7 +709,6 @@ bool TaskEngine::wait_or_abort(int ms) {
 }
 
 void TaskEngine::worker_main(std::string task_class) {
-    // Sync device settings from Basic Options
     JsonVal basic = store_.get_global_config("Basic Options");
     std::string cap = basic.get("截图方式").as_string();
     if (cap.find("BitBlt") != std::string::npos)
@@ -646,6 +735,7 @@ void TaskEngine::worker_main(std::string task_class) {
 
     ocr_.unload_if_idle(std::chrono::seconds(15));
     yolo_.unload_if_idle(std::chrono::seconds(15));
+    templates_.trim_cache();
 
     status_.store(RunStatus::Idle, std::memory_order_release);
     {
@@ -668,7 +758,7 @@ void TaskEngine::execute_daily_pipeline() {
         accounts = {single};
     }
 
-    std::ostringstream summary_rows;
+    std::string summary_rows;
     int executed_stages = 0;
 
     for (const auto& acc : accounts) {
@@ -707,18 +797,15 @@ void TaskEngine::execute_daily_pipeline() {
             execute_single_domain_task(*ts, acc.account_id);
             auto sec = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
             executed_stages++;
-            summary_rows << "<tr><td>" << acc.username << "</td><td>" << enable_key << "</td><td>完成 (" << sec
-                         << "s)</td></tr>\n";
+            summary_rows += "<tr><td>" + acc.username + "</td><td>" + enable_key + "</td><td>完成 (" +
+                            std::to_string(sec) + "s)</td></tr>\n";
         }
     }
 
-    // Write daily summary HTML report & optionally send SMTP notification
     std::string html = "<html><body><h2>OK-EF Lite 一条龙执行报告</h2><table border='1' cellpadding='6'>"
                        "<tr><th>账号</th><th>阶段</th><th>状态</th></tr>" +
-                       summary_rows.str() + "</table></body></html>";
-    std::ofstream rfs(app_root_ / "logs" / "latest_daily_report.html", std::ios::binary | std::ios::trunc);
-    if (rfs)
-        rfs << html;
+                       summary_rows + "</table></body></html>";
+    write_file_bytes(app_root_ / "logs" / "latest_daily_report.html", html);
 
     if (daily_cfg.get("发送邮件通知").as_bool(false) || daily_cfg.get("邮件通知").as_bool(false)) {
         std::string mail_err;
@@ -745,7 +832,7 @@ void TaskEngine::execute_combat_step(const JsonVal& battle_cfg) {
     CombatDecisionSnapshot dec = combat_.decide_next(hud, battle_cfg, ended);
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        latest_frame_ = fb;
+        latest_frame_ = std::move(fb);
         latest_combat_ = dec;
         latest_overlay_.active = true;
         latest_overlay_.status_banner = "COMBAT · " + dec.chosen_action;
@@ -765,7 +852,7 @@ void TaskEngine::execute_combat_step(const JsonVal& battle_cfg) {
         bool hold_mode = battle_cfg.get("终结技释放方式").as_string().find("长按") != std::string::npos;
         device_.send_key(slot, hold_mode ? 520 : 60);
     } else if (act.starts_with("normal_")) {
-        double dur = std::clamp( std::atof(act.c_str() + 7), 0.1, 3.0);
+        double dur = std::clamp(std::atof(act.c_str() + 7), 0.1, 3.0);
         int clicks = std::max(1, static_cast<int>(std::llround(dur / 0.25)));
         for (int i = 0; i < clicks && wait_or_abort(220); ++i)
             device_.click_norm(0.50, 0.50, 0, 30);
@@ -777,6 +864,7 @@ void TaskEngine::execute_combat_step(const JsonVal& battle_cfg) {
 
 void TaskEngine::execute_single_domain_task(const TaskSchema& schema, std::string_view account_id) {
     JsonVal cfg = store_.get_task_config(schema.class_name, account_id);
+    (void)cfg;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         active_stage_ = schema.name;
@@ -794,7 +882,6 @@ void TaskEngine::execute_single_domain_task(const TaskSchema& schema, std::strin
     GameWindowInfo gw = device_.refresh_game_window();
     if (!gw.connected()) {
         log("WARN", schema.class_name, "未检测到 Endfield.exe 游戏窗口 (需 16:9 >= 1280x720)，已预检配置并安全跳过设备交互");
-        // Still exercise domain planners when running diagnostic/navigation tasks offline
         if (schema.class_name.find("Navigate") != std::string::npos ||
             schema.class_name.find("Delivery") != std::string::npos) {
             JsonVal nav_cfg = store_.get_global_config("Nav Config");
@@ -805,14 +892,12 @@ void TaskEngine::execute_single_domain_task(const TaskSchema& schema, std::strin
         return;
     }
 
-    // Live frame inspection + domain dispatch
     FrameBuffer fb;
     if (device_.capture_frame(fb)) {
         OverlayFrameState ov;
         ov.active = true;
         ov.status_banner = schema.name;
 
-        // Check minimap heading if arrow template present
         if (const FrameBuffer* arrow = templates_.arrow_image()) {
             RectI mm_center = NormBox{0.072, 0.118, 0.045, 0.080}.to_pixels(fb.width, fb.height);
             auto heading = detect_arrow_heading(fb.view().subview(mm_center), arrow->view(), 0.55);
@@ -822,7 +907,6 @@ void TaskEngine::execute_single_domain_task(const TaskSchema& schema, std::strin
             }
         }
 
-        // Combat / Dungeon tasks run live CombatScheduler + YOLOv8 battle_end loop
         const bool is_combat = (schema.tab_id == "DUNGEON" || schema.tab_id == "COMBAT" ||
                                 schema.class_name == "AutoCombatTask" || schema.class_name == "RealtimeYoloScanTask");
         if (is_combat) {
@@ -838,18 +922,18 @@ void TaskEngine::execute_single_domain_task(const TaskSchema& schema, std::strin
             return;
         }
 
-        // OCR & Template UI state step for non-combat tasks (Mail, Boat, Liaison, Credit, Matrix, Rewards)
         auto ocr_lines = ocr_.recognize(fb.view(), NormBox{0.05, 0.05, 0.90, 0.90}.to_pixels(fb.width, fb.height));
         for (const auto& ln : ocr_lines) {
             ov.boxes.push_back({ln.box, ln.text, 0xFFFFFA00u});
         }
+        const int fw = fb.width, fh = fb.height;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            latest_frame_ = fb;
+            latest_frame_ = std::move(fb);
             latest_overlay_ = std::move(ov);
         }
         log("INFO", schema.class_name,
-            "捕获 " + std::to_string(fb.width) + "x" + std::to_string(fb.height) + " 帧 · OCR 识别 " +
+            "捕获 " + std::to_string(fw) + "x" + std::to_string(fh) + " 帧 · OCR 识别 " +
                 std::to_string(ocr_lines.size()) + " 处文本区域");
     }
 }
@@ -861,9 +945,15 @@ bool TaskEngine::is_trigger_enabled(std::string_view class_name) const {
 }
 
 void TaskEngine::set_trigger_enabled(std::string_view class_name, bool enabled) {
+    bool need_spawn = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         trigger_enabled_[std::string(class_name)] = enabled;
+        need_spawn = enabled && !trigger_thread_.joinable();
+    }
+    if (need_spawn) {
+        quit_triggers_.store(false, std::memory_order_release);
+        trigger_thread_ = std::thread(&TaskEngine::trigger_loop, this);
     }
     log("INFO", "Trigger", std::string(class_name) + (enabled ? " 实时触发器已开启" : " 实时触发器已关闭"));
 }
@@ -919,10 +1009,10 @@ std::vector<ScriptEntry> TaskEngine::list_scripts() const {
     for (const auto& de : std::filesystem::directory_iterator(app_root_ / "scripts", ec)) {
         if (!de.is_regular_file() || de.path().extension() != L".json")
             continue;
-        std::ifstream ifs(de.path(), std::ios::binary);
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        JsonVal j = JsonVal::parse_or_null(oss.str());
+        std::string raw;
+        if (!read_file_bytes(de.path(), raw))
+            continue;
+        JsonVal j = JsonVal::parse_or_null(raw);
         ScriptEntry se;
         se.name = j.get("name").is_string() ? j.get("name").as_string() : wide_to_utf8(de.path().stem().wstring());
         se.path = de.path();
@@ -944,22 +1034,18 @@ bool TaskEngine::create_sample_script(std::string_view name, std::string* err) {
     root.set("steps", std::move(steps));
 
     auto out_p = app_root_ / "scripts" / (std::string(name) + ".json");
-    std::ofstream ofs(out_p, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
+    if (!write_file_bytes(out_p, root.dump(2))) {
         if (err) *err = "无法创建脚本文件";
         return false;
     }
-    ofs << root.dump(2);
     return true;
 }
 
 bool TaskEngine::run_script(const std::filesystem::path& path) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs)
+    std::string raw;
+    if (!read_file_bytes(path, raw))
         return false;
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    JsonVal j = JsonVal::parse_or_null(oss.str());
+    JsonVal j = JsonVal::parse_or_null(raw);
     const auto& steps = j.get("steps").as_array();
     log("INFO", "Script", "执行脚本: " + wide_to_utf8(path.filename().wstring()) + " (" + std::to_string(steps.size()) + " 步)");
     for (const auto& st : steps) {
@@ -980,14 +1066,12 @@ std::vector<PluginEntry> TaskEngine::list_plugins() const {
 }
 
 bool TaskEngine::import_plugin_manifest(const std::filesystem::path& path, std::string* err) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
+    std::string raw;
+    if (!read_file_bytes(path, raw)) {
         if (err) *err = "无法读取插件清单";
         return false;
     }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    JsonVal j = JsonVal::parse_or_null(oss.str());
+    JsonVal j = JsonVal::parse_or_null(raw);
     if (!j.is_object() || !j.get("id").is_string()) {
         if (err) *err = "插件清单必须包含 id 字段";
         return false;
@@ -1037,29 +1121,30 @@ std::string TaskEngine::eval_debug_expression(std::string_view expr) {
                "  status              - 查看游戏窗口、模板库与推理引擎加载状态\n"
                "  templates           - 列出已裁剪打包的 COCO 模板数量与示例\n"
                "  maps                - 列出已加载导航网格地图并执行一次 A* 测速\n"
-               "  yolo                - 加载 battle_end.oknn (Q8 AVX2) 并对当前帧/测试帧执行推理测速\n"
-               "  ocr                 - 加载 det.oknn + rec.oknn 并对当前帧/测试帧执行 OCR 测速\n"
+               "  yolo                - 加载 battle_end.oknn (Q4 AVX2) 并对当前帧/测试帧执行推理测速\n"
+               "  ocr                 - 加载 det.oknn + rec.oknn (Q8 AVX2) 并对当前帧/测试帧执行 OCR 测速\n"
                "  ast <json>          - 规范化并求值实时条件轮换 AST";
     }
     if (cmd == "status") {
         auto gw = device_.refresh_game_window();
-        std::ostringstream oss;
-        oss << "Window: " << (gw.connected() ? ("CONNECTED " + std::to_string(gw.client_w) + "x" + std::to_string(gw.client_h)) : "OFFLINE")
-            << "\nTemplates: " << templates_.names().size()
-            << "\nNav Grids: " << nav_.available_maps().size()
-            << "\nOCR Loaded: " << (ocr_.is_loaded() ? "Yes" : "Lazy (unloaded)")
-            << "\nYOLO Loaded: " << (yolo_.is_loaded() ? "Yes" : "Lazy (unloaded)");
-        return oss.str();
+        std::string out = "Window: ";
+        out += gw.connected() ? ("CONNECTED " + std::to_string(gw.client_w) + "x" + std::to_string(gw.client_h)) : "OFFLINE";
+        out += "\nTemplates: " + std::to_string(templates_.names().size());
+        out += "\nNav Grids: " + std::to_string(nav_.available_maps().size());
+        out += "\nOCR Loaded: ";
+        out += ocr_.is_loaded() ? "Yes" : "Lazy (unloaded)";
+        out += "\nYOLO Loaded: ";
+        out += yolo_.is_loaded() ? "Yes" : "Lazy (unloaded)";
+        return out;
     }
     if (cmd == "templates") {
         auto names = templates_.names();
-        std::ostringstream oss;
-        oss << "Total templates in okef.pak: " << names.size() << "\nSample: ";
+        std::string out = "Total templates in okef.pak: " + std::to_string(names.size()) + "\nSample: ";
         for (std::size_t i = 0; i < std::min<std::size_t>(12, names.size()); ++i) {
-            if (i) oss << ", ";
-            oss << names[i];
+            if (i) out += ", ";
+            out += names[i];
         }
-        return oss.str();
+        return out;
     }
     if (cmd == "maps") {
         auto maps = nav_.available_maps();
@@ -1067,15 +1152,15 @@ std::string TaskEngine::eval_debug_expression(std::string_view expr) {
         auto res = nav_.plan_path(maps.empty() ? "" : maps.front(), -20.0, -20.0, 45.0, 45.0,
                                   store_.get_global_config("Nav Config"));
         auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-        std::ostringstream oss;
-        oss << "Maps (" << maps.size() << "): ";
+        std::string out = "Maps (" + std::to_string(maps.size()) + "): ";
         for (std::size_t i = 0; i < maps.size(); ++i) {
-            if (i) oss << ", ";
-            oss << maps[i];
+            if (i) out += ", ";
+            out += maps[i];
         }
-        oss << "\nA* Benchmark [" << res.map_id << "]: " << res.message << " · expanded=" << res.expanded_nodes
-            << " · time=" << (us / 1000.0) << " ms";
-        return oss.str();
+        char tbuf[128]{};
+        std::snprintf(tbuf, sizeof(tbuf), " · expanded=%d · time=%.2f ms", res.expanded_nodes, us / 1000.0);
+        out += "\nA* Benchmark [" + res.map_id + "]: " + res.message + tbuf;
+        return out;
     }
     if (cmd == "yolo") {
         FrameBuffer fb;
@@ -1087,7 +1172,7 @@ std::string TaskEngine::eval_debug_expression(std::string_view expr) {
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         if (!err.empty())
             return "YOLO Error: " + err;
-        return "YOLOv8 Q8 (battle_end.oknn) 640x640 AVX2 inference: " + std::to_string(ms) +
+        return "YOLOv8 Q4 (battle_end.oknn) 640x640 AVX2 inference: " + std::to_string(ms) +
                " ms · detections=" + std::to_string(hits.size());
     }
     if (cmd == "ocr") {

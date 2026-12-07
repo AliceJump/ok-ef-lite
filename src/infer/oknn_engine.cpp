@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <immintrin.h>
 #include <intrin.h>
+#include <malloc.h>
 
 #include <algorithm>
 #include <array>
@@ -24,10 +25,17 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'K', 'A', 'P', 'N', 'N', '0', '1'};
 constexpr char kMagicZ[8] = {'O', 'K', 'A', 'P', 'N', 'Z', '0', '1'};
-constexpr std::uint32_t kQ4GroupSize = 32u;
+constexpr char kMagicL[8] = {'O', 'K', 'A', 'P', 'N', 'L', '0', '1'};
 
 enum DType : std::uint8_t { kF32 = 0, kI64 = 1 };
-enum Storage : std::uint8_t { kStoreF32 = 0, kStoreF16 = 1, kStoreQ8Row = 2, kStoreI64 = 3, kStoreQ4Group = 4 };
+enum Storage : std::uint8_t {
+    kStoreF32 = 0,
+    kStoreF16 = 1,
+    kStoreQ8Row = 2,
+    kStoreI64 = 3,
+    kStoreQ4Group = 4,   // group size 32
+    kStoreQ4Group64 = 5  // group size 64
+};
 
 enum Opcode : std::uint8_t {
     kOpConv = 1,
@@ -60,6 +68,25 @@ enum Opcode : std::uint8_t {
     kOpBatchNorm = 28,
     kOpSplit = 29,
 };
+
+struct InferTlsScratch {
+    std::vector<float> b0, b1, b2, b3;
+    std::vector<float> w0, w1;
+    std::vector<float> col, out;
+
+    void clear() noexcept {
+        std::vector<float>().swap(b0);
+        std::vector<float>().swap(b1);
+        std::vector<float>().swap(b2);
+        std::vector<float>().swap(b3);
+        std::vector<float>().swap(w0);
+        std::vector<float>().swap(w1);
+        std::vector<float>().swap(col);
+        std::vector<float>().swap(out);
+    }
+};
+
+thread_local InferTlsScratch g_tls;
 
 inline float hsum256(__m256 v) noexcept {
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -118,26 +145,63 @@ float fp16_to_fp32(std::uint16_t h) noexcept {
     return out;
 }
 
-inline void unpack_q4_row_f32(const std::uint8_t* packed, const std::uint16_t* scales, int cols, float* dst,
-                              bool useAvx2) noexcept {
+inline void unpack_q4_32_avx2(const std::uint8_t* p16, __m256 sv, float* out) noexcept {
+    const __m128i mask0F = _mm_set1_epi8(0x0F);
+    const __m128i bias8 = _mm_set1_epi8(8);
+    const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p16));
+    const __m128i lo = _mm_sub_epi8(_mm_and_si128(bytes, mask0F), bias8);
+    const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(bytes, 4), mask0F), bias8);
+    const __m128i v0_15 = _mm_unpacklo_epi8(lo, hi);
+    const __m128i v16_31 = _mm_unpackhi_epi8(lo, hi);
+    _mm256_storeu_ps(out + 0, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v0_15)), sv));
+    _mm256_storeu_ps(out + 8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v0_15, 8))), sv));
+    _mm256_storeu_ps(out + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16_31)), sv));
+    _mm256_storeu_ps(out + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16_31, 8))), sv));
+}
+
+inline void unpack_q4_row_f32(const std::uint8_t* packed, const std::uint16_t* scales, int cols, int groupSize,
+                              float* dst, bool useAvx2) noexcept {
+    if (groupSize == 64) {
+        const int fullGroups = cols >> 6;
+        if (useAvx2) {
+            for (int g = 0; g < fullGroups; ++g) {
+                const __m256 sv = _mm256_set1_ps(fp16_to_fp32(scales[g]));
+                const std::uint8_t* p = packed + std::ptrdiff_t(g) * 32;
+                float* out = dst + std::ptrdiff_t(g) * 64;
+                unpack_q4_32_avx2(p, sv, out);
+                unpack_q4_32_avx2(p + 16, sv, out + 32);
+            }
+        } else {
+            for (int g = 0; g < fullGroups; ++g) {
+                const float s = fp16_to_fp32(scales[g]);
+                const std::uint8_t* p = packed + std::ptrdiff_t(g) * 32;
+                float* out = dst + std::ptrdiff_t(g) * 64;
+                for (int j = 0; j < 32; ++j) {
+                    const std::uint8_t byte = p[j];
+                    out[2 * j] = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * s;
+                    out[2 * j + 1] = static_cast<float>(static_cast<int>((byte >> 4) & 0x0Fu) - 8) * s;
+                }
+            }
+        }
+        const int remStart = fullGroups << 6;
+        if (remStart < cols) {
+            const float s = fp16_to_fp32(scales[fullGroups]);
+            const std::uint8_t* p = packed + std::ptrdiff_t(fullGroups) * 32;
+            for (int j = remStart; j < cols; ++j) {
+                const int idx = j - remStart;
+                const std::uint8_t byte = p[idx >> 1];
+                const int nib = (idx & 1) ? static_cast<int>((byte >> 4) & 0x0Fu) : static_cast<int>(byte & 0x0Fu);
+                dst[j] = static_cast<float>(nib - 8) * s;
+            }
+        }
+        return;
+    }
+
     const int fullGroups = cols >> 5;
     if (useAvx2) {
-        const __m128i mask0F = _mm_set1_epi8(0x0F);
-        const __m128i bias8 = _mm_set1_epi8(8);
         for (int g = 0; g < fullGroups; ++g) {
             const __m256 sv = _mm256_set1_ps(fp16_to_fp32(scales[g]));
-            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed + std::ptrdiff_t(g) * 16));
-            const __m128i lo = _mm_sub_epi8(_mm_and_si128(bytes, mask0F), bias8);
-            const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(bytes, 4), mask0F), bias8);
-            const __m128i v0_15 = _mm_unpacklo_epi8(lo, hi);
-            const __m128i v16_31 = _mm_unpackhi_epi8(lo, hi);
-            float* out = dst + std::ptrdiff_t(g) * 32;
-            _mm256_storeu_ps(out + 0, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v0_15)), sv));
-            _mm256_storeu_ps(out + 8,
-                             _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v0_15, 8))), sv));
-            _mm256_storeu_ps(out + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16_31)), sv));
-            _mm256_storeu_ps(out + 24,
-                             _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16_31, 8))), sv));
+            unpack_q4_32_avx2(packed + std::ptrdiff_t(g) * 16, sv, dst + std::ptrdiff_t(g) * 32);
         }
     } else {
         for (int g = 0; g < fullGroups; ++g) {
@@ -195,7 +259,6 @@ inline float fast_erf(float x) noexcept {
     return x < 0.f ? -y : y;
 }
 
-// AVX2 + Scalar Q8/Q4/F32 GEMM and Depthwise Conv kernels
 void gemmRowQ8Range_avx2(int rows, int cols, int k, const float* a, const std::int8_t* qB, const float* scalesB,
                          const float* bias, float* c, int colStart, int colEnd) {
     if (rows <= 0 || colStart >= colEnd)
@@ -268,36 +331,36 @@ void gemmRowQ8Range_avx2(int rows, int cols, int k, const float* a, const std::i
     }
 }
 
-void gemmRowQ4Range_avx2(int rows, int cols, int k, int groupsPerRow, const float* a, const std::uint8_t* q4B,
-                         const std::uint16_t* scalesF16, const float* bias, float* c, int colStart, int colEnd,
-                         bool useAvx2) {
+void gemmRowQ4Range_avx2(int rows, int cols, int k, int groupsPerRow, int groupSize, const float* a,
+                         const std::uint8_t* q4B, const std::uint16_t* scalesF16, const float* bias, float* c,
+                         int colStart, int colEnd, bool useAvx2) {
     if (rows <= 0 || colStart >= colEnd)
         return;
-    static thread_local std::vector<float> tlsB0, tlsB1, tlsB2, tlsB3;
     const std::size_t kSz = static_cast<std::size_t>(k);
-    tlsB0.resize(kSz);
+    const std::ptrdiff_t rowPackedBytes = std::ptrdiff_t(groupsPerRow) * (groupSize >> 1);
+    g_tls.b0.resize(kSz);
     int n = colStart;
     if (useAvx2) {
-        tlsB1.resize(kSz);
-        tlsB2.resize(kSz);
-        tlsB3.resize(kSz);
+        g_tls.b1.resize(kSz);
+        g_tls.b2.resize(kSz);
+        g_tls.b3.resize(kSz);
         for (; n + 3 < colEnd; n += 4) {
-            unpack_q4_row_f32(q4B + std::ptrdiff_t(n) * groupsPerRow * 16,
-                              scalesF16 + std::ptrdiff_t(n) * groupsPerRow, k, tlsB0.data(), true);
-            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 1) * groupsPerRow * 16,
-                              scalesF16 + std::ptrdiff_t(n + 1) * groupsPerRow, k, tlsB1.data(), true);
-            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 2) * groupsPerRow * 16,
-                              scalesF16 + std::ptrdiff_t(n + 2) * groupsPerRow, k, tlsB2.data(), true);
-            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 3) * groupsPerRow * 16,
-                              scalesF16 + std::ptrdiff_t(n + 3) * groupsPerRow, k, tlsB3.data(), true);
+            unpack_q4_row_f32(q4B + std::ptrdiff_t(n) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n) * groupsPerRow,
+                              k, groupSize, g_tls.b0.data(), true);
+            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 1) * rowPackedBytes,
+                              scalesF16 + std::ptrdiff_t(n + 1) * groupsPerRow, k, groupSize, g_tls.b1.data(), true);
+            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 2) * rowPackedBytes,
+                              scalesF16 + std::ptrdiff_t(n + 2) * groupsPerRow, k, groupSize, g_tls.b2.data(), true);
+            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 3) * rowPackedBytes,
+                              scalesF16 + std::ptrdiff_t(n + 3) * groupsPerRow, k, groupSize, g_tls.b3.data(), true);
             const float bias0 = bias ? bias[n] : 0.f;
             const float bias1 = bias ? bias[n + 1] : 0.f;
             const float bias2 = bias ? bias[n + 2] : 0.f;
             const float bias3 = bias ? bias[n + 3] : 0.f;
-            const float* b0 = tlsB0.data();
-            const float* b1 = tlsB1.data();
-            const float* b2 = tlsB2.data();
-            const float* b3 = tlsB3.data();
+            const float* b0 = g_tls.b0.data();
+            const float* b1 = g_tls.b1.data();
+            const float* b2 = g_tls.b2.data();
+            const float* b3 = g_tls.b3.data();
             for (int m = 0; m < rows; ++m) {
                 const float* aRow = a + std::ptrdiff_t(m) * k;
                 float* cRow = c + std::ptrdiff_t(m) * cols;
@@ -327,10 +390,10 @@ void gemmRowQ4Range_avx2(int rows, int cols, int k, int groupsPerRow, const floa
         }
     }
     for (; n < colEnd; ++n) {
-        unpack_q4_row_f32(q4B + std::ptrdiff_t(n) * groupsPerRow * 16,
-                          scalesF16 + std::ptrdiff_t(n) * groupsPerRow, k, tlsB0.data(), useAvx2);
+        unpack_q4_row_f32(q4B + std::ptrdiff_t(n) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n) * groupsPerRow, k,
+                          groupSize, g_tls.b0.data(), useAvx2);
         const float bn = bias ? bias[n] : 0.f;
-        const float* bRow = tlsB0.data();
+        const float* bRow = g_tls.b0.data();
         for (int m = 0; m < rows; ++m) {
             const float* aRow = a + std::ptrdiff_t(m) * k;
             float sum = 0.f;
@@ -473,31 +536,31 @@ void gemm1x1F32Range(int /*oc*/, int hw, int ic, const float* w, const float* x,
     }
 }
 
-void gemm1x1Q4Range_avx2(int /*oc*/, int hw, int ic, int groupsPerRow, const std::uint8_t* q4W,
-                         const std::uint16_t* scalesF16, const float* x, const float* bias, float* y,
-                         int ocStart, int ocEnd, bool useAvx2) {
+void gemm1x1Q4Range_avx2(int /*oc*/, int hw, int ic, int groupsPerRow, int groupSize, const std::uint8_t* q4W,
+                         const std::uint16_t* scalesF16, const float* x, const float* bias, float* y, int ocStart,
+                         int ocEnd, bool useAvx2) {
     if (hw <= 0 || ocStart >= ocEnd)
         return;
-    static thread_local std::vector<float> tlsW0, tlsW1;
-    tlsW0.resize(static_cast<std::size_t>(ic));
+    const std::ptrdiff_t rowPackedBytes = std::ptrdiff_t(groupsPerRow) * (groupSize >> 1);
+    g_tls.w0.resize(static_cast<std::size_t>(ic));
     if (!useAvx2) {
         for (int o = ocStart; o < ocEnd; ++o) {
-            unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * groupsPerRow * 16,
-                              scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic, tlsW0.data(), false);
-            gemm1x1F32Range(1, hw, ic, tlsW0.data(), x, bias ? (bias + o) : nullptr, y + std::ptrdiff_t(o) * hw, hw, 0,
-                            1);
+            unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * rowPackedBytes, scalesF16 + std::ptrdiff_t(o) * groupsPerRow,
+                              ic, groupSize, g_tls.w0.data(), false);
+            gemm1x1F32Range(1, hw, ic, g_tls.w0.data(), x, bias ? (bias + o) : nullptr, y + std::ptrdiff_t(o) * hw, hw,
+                            0, 1);
         }
         return;
     }
-    tlsW1.resize(static_cast<std::size_t>(ic));
+    g_tls.w1.resize(static_cast<std::size_t>(ic));
     int o = ocStart;
     for (; o + 1 < ocEnd; o += 2) {
-        unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * groupsPerRow * 16,
-                          scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic, tlsW0.data(), true);
-        unpack_q4_row_f32(q4W + std::ptrdiff_t(o + 1) * groupsPerRow * 16,
-                          scalesF16 + std::ptrdiff_t(o + 1) * groupsPerRow, ic, tlsW1.data(), true);
-        const float* w0 = tlsW0.data();
-        const float* w1 = tlsW1.data();
+        unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * rowPackedBytes, scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic,
+                          groupSize, g_tls.w0.data(), true);
+        unpack_q4_row_f32(q4W + std::ptrdiff_t(o + 1) * rowPackedBytes,
+                          scalesF16 + std::ptrdiff_t(o + 1) * groupsPerRow, ic, groupSize, g_tls.w1.data(), true);
+        const float* w0 = g_tls.w0.data();
+        const float* w1 = g_tls.w1.data();
         const float b0 = bias ? bias[o] : 0.f;
         const float b1 = bias ? bias[o + 1] : 0.f;
         const __m256 bv0 = _mm256_set1_ps(b0);
@@ -556,9 +619,9 @@ void gemm1x1Q4Range_avx2(int /*oc*/, int hw, int ic, int groupsPerRow, const std
         }
     }
     if (o < ocEnd) {
-        unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * groupsPerRow * 16,
-                          scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic, tlsW0.data(), true);
-        const float* w = tlsW0.data();
+        unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * rowPackedBytes, scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic,
+                          groupSize, g_tls.w0.data(), true);
+        const float* w = g_tls.w0.data();
         const float b = bias ? bias[o] : 0.f;
         const __m256 bv = _mm256_set1_ps(b);
         float* yo = y + std::ptrdiff_t(o) * hw;
@@ -664,13 +727,15 @@ struct Tensor {
     std::vector<std::int64_t> dims;
     std::vector<float> f32;
     std::vector<std::int64_t> i64;
-    std::uint32_t qRows{}, qCols{}, qGroupsPerRow{};
+    std::uint32_t qRows{}, qCols{}, qGroupsPerRow{}, qGroupSize{32};
     std::vector<float> qScales;
     std::vector<std::int8_t> qData;
     std::vector<std::uint16_t> q4Scales;
     std::vector<std::uint8_t> q4Packed;
 
     std::size_t numel() const noexcept { return element_count(dims); }
+    bool is_q4() const noexcept { return storage == kStoreQ4Group || storage == kStoreQ4Group64; }
+
     void reset() {
         dims.clear();
         std::vector<float>().swap(f32);
@@ -680,6 +745,7 @@ struct Tensor {
         std::vector<std::uint16_t>().swap(q4Scales);
         std::vector<std::uint8_t>().swap(q4Packed);
         qRows = qCols = qGroupsPerRow = 0;
+        qGroupSize = 32;
     }
 };
 
@@ -713,6 +779,8 @@ public:
         }
     }
 
+    std::mutex& exec_mutex() noexcept { return execMutex_; }
+
     template <class Fn> void run(int total, int minPerTask, Fn&& fn) {
         const int threads = numWorkers_ + 1;
         const int parts = minPerTask > 0 ? std::min(threads, total / minPerTask) : threads;
@@ -735,6 +803,11 @@ public:
         fn(0, firstEnd);
         std::unique_lock<std::mutex> lock(mutex_);
         cvDone_.wait(lock, [&] { return remaining_ == 0; });
+    }
+
+    void trim_all_tls() {
+        const int threads = numWorkers_ + 1;
+        run(threads, 1, [](int, int) { g_tls.clear(); });
     }
 
 private:
@@ -761,6 +834,7 @@ private:
         }
     }
 
+    std::mutex execMutex_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable cvDone_;
@@ -774,6 +848,11 @@ private:
     std::uint64_t epoch_{};
     bool quit_{};
 };
+
+WorkerPool& shared_worker_pool() {
+    static WorkerPool instance;
+    return instance;
+}
 
 struct ByteReader {
     const std::uint8_t* ptr{};
@@ -792,6 +871,27 @@ struct ByteReader {
         out.resize(count);
         return readRaw(out.data(), count * sizeof(T));
     }
+    template <class T> bool readVecShuffled(std::vector<T>& out, std::size_t count, bool shuffled) {
+        const std::size_t totalBytes = count * sizeof(T);
+        if (totalBytes > rem)
+            return false;
+        out.resize(count);
+        if (!shuffled || count <= 1 || (sizeof(T) != 2 && sizeof(T) != 4)) {
+            if (totalBytes)
+                std::memcpy(out.data(), ptr, totalBytes);
+        } else {
+            auto* dst = reinterpret_cast<std::uint8_t*>(out.data());
+            constexpr std::size_t kStride = sizeof(T);
+            for (std::size_t j = 0; j < count; ++j) {
+                for (std::size_t b = 0; b < kStride; ++b) {
+                    dst[j * kStride + b] = ptr[b * count + j];
+                }
+            }
+        }
+        ptr += totalBytes;
+        rem -= totalBytes;
+        return true;
+    }
 };
 
 } // namespace
@@ -805,7 +905,6 @@ struct OknnModel::Impl {
     std::vector<std::int32_t> lastUse;
     std::vector<Node> nodes;
     bool avx2{has_avx2_fma()};
-    WorkerPool pool;
 
     std::mutex runMutex;
     std::vector<Tensor> values;
@@ -819,32 +918,49 @@ struct OknnModel::Impl {
 
     void allocF32(Tensor& t, std::size_t n) {
         if (t.f32.capacity() < n && !f32Scratch.empty()) {
+            const std::size_t maxCap = std::max<std::size_t>(n * 4, 65536);
             std::size_t bestIdx = f32Scratch.size();
             std::size_t bestCap = std::numeric_limits<std::size_t>::max();
             for (std::size_t i = 0; i < f32Scratch.size(); ++i) {
                 const std::size_t cap = f32Scratch[i].capacity();
-                if (cap >= n && cap < bestCap) {
+                if (cap >= n && cap <= maxCap && cap < bestCap) {
                     bestCap = cap;
                     bestIdx = i;
                 }
             }
-            if (bestIdx == f32Scratch.size())
-                bestIdx = f32Scratch.size() - 1;
-            t.f32 = std::move(f32Scratch[bestIdx]);
-            if (bestIdx + 1 != f32Scratch.size())
-                f32Scratch[bestIdx] = std::move(f32Scratch.back());
-            f32Scratch.pop_back();
+            if (bestIdx < f32Scratch.size()) {
+                t.f32 = std::move(f32Scratch[bestIdx]);
+                if (bestIdx + 1 != f32Scratch.size())
+                    f32Scratch[bestIdx] = std::move(f32Scratch.back());
+                f32Scratch.pop_back();
+            }
         }
         t.f32.resize(n);
     }
 
     void recycleTensor(Tensor& t) {
-        if (t.f32.capacity() > 0 && f32Scratch.size() < 48)
-            f32Scratch.push_back(std::move(t.f32));
+        constexpr std::size_t kMaxScratch = 6;
+        if (t.f32.capacity() > 0) {
+            if (f32Scratch.size() < kMaxScratch) {
+                f32Scratch.push_back(std::move(t.f32));
+            } else {
+                std::size_t dropIdx = 0;
+                std::size_t maxSeen = f32Scratch[0].capacity();
+                for (std::size_t i = 1; i < f32Scratch.size(); ++i) {
+                    if (f32Scratch[i].capacity() > maxSeen) {
+                        maxSeen = f32Scratch[i].capacity();
+                        dropIdx = i;
+                    }
+                }
+                if (t.f32.capacity() < maxSeen)
+                    f32Scratch[dropIdx] = std::move(t.f32);
+            }
+        }
         t.reset();
     }
 
     bool execConv(const Node& node, const std::atomic<bool>* cancel, std::string* err) {
+        WorkerPool& pool = shared_worker_pool();
         const Tensor& x = tensor(node.inputs[0]);
         const Tensor& w = tensor(node.inputs[1]);
         const Tensor* b = (node.inputs.size() >= 3 && node.inputs[2] >= 0) ? &tensor(node.inputs[2]) : nullptr;
@@ -938,11 +1054,12 @@ struct OknnModel::Impl {
                 pool.run(oc, 8, [&](int o0, int o1) {
                     gemm1x1Q8Range_avx2(oc, hw, ic, w.qData.data(), w.qScales.data(), x.f32.data(), biasPtr, y.f32.data(), o0, o1);
                 });
-            } else if (w.storage == kStoreQ4Group) {
+            } else if (w.is_q4()) {
                 const int gpr = static_cast<int>(w.qGroupsPerRow);
+                const int gsz = static_cast<int>(w.qGroupSize);
                 pool.run(oc, 8, [&](int o0, int o1) {
-                    gemm1x1Q4Range_avx2(oc, hw, ic, gpr, w.q4Packed.data(), w.q4Scales.data(), x.f32.data(), biasPtr,
-                                        y.f32.data(), o0, o1, avx2);
+                    gemm1x1Q4Range_avx2(oc, hw, ic, gpr, gsz, w.q4Packed.data(), w.q4Scales.data(), x.f32.data(),
+                                        biasPtr, y.f32.data(), o0, o1, avx2);
                 });
             } else {
                 pool.run(oc, 8, [&](int o0, int o1) {
@@ -971,28 +1088,29 @@ struct OknnModel::Impl {
                     const int rowsPerTask = std::max(1, std::min(oh, std::max(1, kStrip / std::max(1, ow))));
                     const int numRowTasks = (oh + rowsPerTask - 1) / rowsPerTask;
                     const bool useQ8 = (w.storage == kStoreQ8Row);
-                    const bool useQ4 = (w.storage == kStoreQ4Group);
+                    const bool useQ4 = w.is_q4();
                     const int gpr = static_cast<int>(w.qGroupsPerRow);
+                    const int gsz = static_cast<int>(w.qGroupSize);
+                    const std::ptrdiff_t rowPacked = std::ptrdiff_t(gpr) * (gsz >> 1);
                     const std::int8_t* qW = useQ8 ? (w.qData.data() + wRowOff * kDim) : nullptr;
                     const float* sc = useQ8 ? (w.qScales.data() + wRowOff) : nullptr;
-                    const std::uint8_t* q4W = useQ4 ? (w.q4Packed.data() + wRowOff * gpr * 16) : nullptr;
+                    const std::uint8_t* q4W = useQ4 ? (w.q4Packed.data() + wRowOff * rowPacked) : nullptr;
                     const std::uint16_t* q4S = useQ4 ? (w.q4Scales.data() + wRowOff * gpr) : nullptr;
                     const float* fW = (!useQ8 && !useQ4) ? (w.f32.data() + wRowOff * kDim) : nullptr;
                     pool.run(numRowTasks, 1, [&](int t0, int t1) {
-                        static thread_local std::vector<float> tlsCol, tlsOut;
                         for (int t = t0; t < t1; ++t) {
                             if (stopped(cancel)) break;
                             const int oy0 = t * rowsPerTask;
                             const int oy1 = std::min(oh, oy0 + rowsPerTask);
                             const int rowsCnt = oy1 - oy0;
                             const int chunk = rowsCnt * ow;
-                            tlsCol.resize(std::size_t(kDim) * chunk);
+                            g_tls.col.resize(std::size_t(kDim) * chunk);
                             for (int c = 0; c < icPerG; ++c) {
                                 const float* xCh = xGrp + std::ptrdiff_t(c) * ih * iw;
                                 for (int ky = 0; ky < kh; ++ky) {
                                     for (int kx = 0; kx < kw; ++kx) {
                                         const int kr = (c * kh + ky) * kw + kx;
-                                        float* dstBase = tlsCol.data() + std::ptrdiff_t(kr) * chunk;
+                                        float* dstBase = g_tls.col.data() + std::ptrdiff_t(kr) * chunk;
                                         const int kxOff = kx - pl;
                                         const int num0 = -kxOff;
                                         const int num1 = iw - 1 - kxOff;
@@ -1019,17 +1137,17 @@ struct OknnModel::Impl {
                                     }
                                 }
                             }
-                            tlsOut.resize(std::size_t(ocPerG) * chunk);
+                            g_tls.out.resize(std::size_t(ocPerG) * chunk);
                             if (useQ8) {
-                                gemm1x1Q8Range_avx2(ocPerG, chunk, kDim, qW, sc, tlsCol.data(), gBias, tlsOut.data(), 0, ocPerG);
+                                gemm1x1Q8Range_avx2(ocPerG, chunk, kDim, qW, sc, g_tls.col.data(), gBias, g_tls.out.data(), 0, ocPerG);
                             } else if (useQ4) {
-                                gemm1x1Q4Range_avx2(ocPerG, chunk, kDim, gpr, q4W, q4S, tlsCol.data(), gBias, tlsOut.data(), 0, ocPerG, avx2);
+                                gemm1x1Q4Range_avx2(ocPerG, chunk, kDim, gpr, gsz, q4W, q4S, g_tls.col.data(), gBias, g_tls.out.data(), 0, ocPerG, avx2);
                             } else {
-                                gemm1x1F32Range(ocPerG, chunk, kDim, fW, tlsCol.data(), gBias, tlsOut.data(), chunk, 0, ocPerG);
+                                gemm1x1F32Range(ocPerG, chunk, kDim, fW, g_tls.col.data(), gBias, g_tls.out.data(), chunk, 0, ocPerG);
                             }
                             for (int o = 0; o < ocPerG; ++o) {
                                 std::memcpy(yGrp + std::ptrdiff_t(o) * hw + std::ptrdiff_t(oy0) * ow,
-                                            tlsOut.data() + std::ptrdiff_t(o) * chunk,
+                                            g_tls.out.data() + std::ptrdiff_t(o) * chunk,
                                             std::size_t(chunk) * sizeof(float));
                             }
                         }
@@ -1060,12 +1178,13 @@ struct OknnModel::Impl {
                         pool.run(ocPerG, 8, [&](int o0, int o1) {
                             gemm1x1Q8Range_avx2(ocPerG, hw, kDim, qW, sc, im2colBuf.data(), gBias, yGrp, o0, o1);
                         });
-                    } else if (w.storage == kStoreQ4Group) {
+                    } else if (w.is_q4()) {
                         const int gpr = static_cast<int>(w.qGroupsPerRow);
-                        const std::uint8_t* q4W = w.q4Packed.data() + wRowOff * gpr * 16;
+                        const int gsz = static_cast<int>(w.qGroupSize);
+                        const std::uint8_t* q4W = w.q4Packed.data() + wRowOff * gpr * (gsz >> 1);
                         const std::uint16_t* q4S = w.q4Scales.data() + wRowOff * gpr;
                         pool.run(ocPerG, 8, [&](int o0, int o1) {
-                            gemm1x1Q4Range_avx2(ocPerG, hw, kDim, gpr, q4W, q4S, im2colBuf.data(), gBias, yGrp, o0, o1, avx2);
+                            gemm1x1Q4Range_avx2(ocPerG, hw, kDim, gpr, gsz, q4W, q4S, im2colBuf.data(), gBias, yGrp, o0, o1, avx2);
                         });
                     } else {
                         const float* fW = w.f32.data() + wRowOff * kDim;
@@ -1080,6 +1199,7 @@ struct OknnModel::Impl {
     }
 
     bool execConvTranspose(const Node& node, const std::atomic<bool>* cancel, std::string* err) {
+        WorkerPool& pool = shared_worker_pool();
         const Tensor& x = tensor(node.inputs[0]);
         const Tensor& w = tensor(node.inputs[1]);
         const Tensor* b = (node.inputs.size() >= 3 && node.inputs[2] >= 0) ? &tensor(node.inputs[2]) : nullptr;
@@ -1141,6 +1261,7 @@ struct OknnModel::Impl {
     }
 
     bool execPool(const Node& node, bool isMax, std::string* err) {
+        WorkerPool& pool = shared_worker_pool();
         const Tensor& x = tensor(node.inputs[0]);
         if (x.dims.size() != 4 || node.ints.size() < 10) {
             if (err) *err = "Malformed Pool";
@@ -1388,6 +1509,7 @@ struct OknnModel::Impl {
     }
 
     bool execNode(int nodeIdx, const Node& node, const std::atomic<bool>* cancel, std::string* err) {
+        WorkerPool& pool = shared_worker_pool();
         switch (node.opcode) {
         case kOpConv: return execConv(node, cancel, err);
         case kOpConvTranspose: return execConvTranspose(node, cancel, err);
@@ -1495,11 +1617,12 @@ struct OknnModel::Impl {
                 pool.run(nBlocks, 8, [&](int b0, int b1) {
                     gemmRowQ8Range_avx2(rows, n, k, a.f32.data(), b.qData.data(), b.qScales.data(), biasPtr, y.f32.data(), b0 * 4, std::min(n, b1 * 4));
                 });
-            } else if (b.storage == kStoreQ4Group) {
+            } else if (b.is_q4()) {
                 const int gpr = static_cast<int>(b.qGroupsPerRow);
+                const int gsz = static_cast<int>(b.qGroupSize);
                 pool.run(nBlocks, 8, [&](int b0, int b1) {
-                    gemmRowQ4Range_avx2(rows, n, k, gpr, a.f32.data(), b.q4Packed.data(), b.q4Scales.data(), biasPtr,
-                                        y.f32.data(), b0 * 4, std::min(n, b1 * 4), avx2);
+                    gemmRowQ4Range_avx2(rows, n, k, gpr, gsz, a.f32.data(), b.q4Packed.data(), b.q4Scales.data(),
+                                        biasPtr, y.f32.data(), b0 * 4, std::min(n, b1 * 4), avx2);
                 });
             } else {
                 pool.run(nBlocks, 8, [&](int b0, int b1) {
@@ -1749,6 +1872,8 @@ struct OknnModel::Impl {
             y.dtype = x.dtype; y.storage = x.storage; y.dims.clear();
             for (int i = 0; i < rank; ++i) if (!drop[i]) y.dims.push_back(x.dims[i]);
             if (x.dtype == kI64) y.i64 = x.i64;
+            else if (inId >= 0 && !isInit[inId] && lastUse[inId] == nodeIdx && inId != static_cast<int>(node.outputs[0]))
+                y.f32 = std::move(values[inId].f32);
             else { allocF32(y, x.f32.size()); std::memcpy(y.f32.data(), x.f32.data(), x.f32.size() * sizeof(float)); }
             return true;
         }
@@ -1768,6 +1893,8 @@ struct OknnModel::Impl {
             std::size_t xi = 0;
             for (int i = 0; i < outRank; ++i) y.dims[i] = insert[i] ? 1 : x.dims[xi++];
             if (x.dtype == kI64) y.i64 = x.i64;
+            else if (inId >= 0 && !isInit[inId] && lastUse[inId] == nodeIdx && inId != static_cast<int>(node.outputs[0]))
+                y.f32 = std::move(values[inId].f32);
             else { allocF32(y, x.f32.size()); std::memcpy(y.f32.data(), x.f32.data(), x.f32.size() * sizeof(float)); }
             return true;
         }
@@ -1864,7 +1991,10 @@ OknnModel::OknnModel() = default;
 OknnModel::~OknnModel() = default;
 
 void OknnModel::unload() noexcept {
-    impl_.reset();
+    if (impl_) {
+        impl_.reset();
+        _heapmin();
+    }
 }
 
 bool OknnModel::is_loaded() const noexcept {
@@ -1873,7 +2003,8 @@ bool OknnModel::is_loaded() const noexcept {
 
 bool OknnModel::load_file(const std::filesystem::path& path, std::string* error_out) {
     unload();
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         if (error_out) *error_out = "Cannot open .oknn file";
         return false;
@@ -1884,21 +2015,45 @@ bool OknnModel::load_file(const std::filesystem::path& path, std::string* error_
         if (error_out) *error_out = "Invalid .oknn size";
         return false;
     }
-    std::vector<std::uint8_t> raw(static_cast<std::size_t>(sz.QuadPart));
-    DWORD got = 0;
-    bool ok = ReadFile(h, raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr) && got == raw.size();
-    CloseHandle(h);
-    if (!ok) {
-        if (error_out) *error_out = "ReadFile failed on .oknn";
+    HANDLE hMap = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hMap) {
+        CloseHandle(h);
+        if (error_out) *error_out = "CreateFileMappingW failed on .oknn";
         return false;
     }
-    return load_memory(raw.data(), raw.size(), error_out);
+    const auto* view = static_cast<const std::uint8_t*>(MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0));
+    if (!view) {
+        CloseHandle(hMap);
+        CloseHandle(h);
+        if (error_out) *error_out = "MapViewOfFile failed on .oknn";
+        return false;
+    }
+    const bool ok = load_memory(view, static_cast<std::size_t>(sz.QuadPart), error_out);
+    UnmapViewOfFile(view);
+    CloseHandle(hMap);
+    CloseHandle(h);
+    return ok;
 }
 
 bool OknnModel::load_memory(const std::uint8_t* bytes, std::size_t size, std::string* error_out) {
     unload();
     std::vector<std::uint8_t> inflated;
-    if (size >= 12 && std::memcmp(bytes, kMagicZ, 8) == 0) {
+    bool byteShuffled = false;
+
+    if (size >= 15 && std::memcmp(bytes, kMagicL, 8) == 0) {
+        std::uint32_t raw_sz = 0;
+        std::memcpy(&raw_sz, bytes + 8, sizeof(raw_sz));
+        const std::uint8_t flags = bytes[12];
+        const std::uint8_t prop0 = bytes[13];
+        if (raw_sz < 24 || raw_sz > 512u * 1024u * 1024u ||
+            !lzma1_decompress(prop0, bytes + 14, size - 14, inflated, raw_sz) || inflated.size() != raw_sz) {
+            if (error_out) *error_out = "Corrupt LZMA .oknn (OKAPNL01)";
+            return false;
+        }
+        byteShuffled = (flags & 0x01u) != 0;
+        bytes = inflated.data();
+        size = inflated.size();
+    } else if (size >= 12 && std::memcmp(bytes, kMagicZ, 8) == 0) {
         std::uint32_t raw_sz = 0;
         std::memcpy(&raw_sz, bytes + 8, sizeof(raw_sz));
         if (raw_sz < 24 || raw_sz > 512u * 1024u * 1024u ||
@@ -1940,23 +2095,26 @@ bool OknnModel::load_memory(const std::uint8_t* bytes, std::size_t size, std::st
             return false;
         const std::size_t n = t.numel();
         if (st == kStoreF32) {
-            if (!rd.readVec(t.f32, n)) return false;
+            if (!rd.readVecShuffled(t.f32, n, byteShuffled)) return false;
         } else if (st == kStoreF16) {
             std::vector<std::uint16_t> u16;
-            if (!rd.readVec(u16, n)) return false;
+            if (!rd.readVecShuffled(u16, n, byteShuffled)) return false;
             t.f32.resize(n);
             for (std::size_t j = 0; j < n; ++j) t.f32[j] = fp16_to_fp32(u16[j]);
             t.storage = kStoreF32;
         } else if (st == kStoreQ8Row) {
             if (!rd.read(t.qRows) || !rd.read(t.qCols) || std::size_t(t.qRows) * t.qCols != n ||
-                !rd.readVec(t.qScales, t.qRows) || !rd.readVec(t.qData, n))
+                !rd.readVecShuffled(t.qScales, t.qRows, byteShuffled) || !rd.readVec(t.qData, n))
                 return false;
-        } else if (st == kStoreQ4Group) {
+        } else if (st == kStoreQ4Group || st == kStoreQ4Group64) {
             if (!rd.read(t.qRows) || !rd.read(t.qCols) || std::size_t(t.qRows) * t.qCols != n)
                 return false;
-            t.qGroupsPerRow = (t.qCols + kQ4GroupSize - 1u) / kQ4GroupSize;
+            t.qGroupSize = (st == kStoreQ4Group64) ? 64u : 32u;
+            t.qGroupsPerRow = (t.qCols + t.qGroupSize - 1u) / t.qGroupSize;
             const std::size_t totalGroups = static_cast<std::size_t>(t.qRows) * t.qGroupsPerRow;
-            if (!rd.readVec(t.q4Scales, totalGroups) || !rd.readVec(t.q4Packed, totalGroups * 16u))
+            const std::size_t packedBytesPerGroup = t.qGroupSize >> 1;
+            if (!rd.readVecShuffled(t.q4Scales, totalGroups, byteShuffled) ||
+                !rd.readVec(t.q4Packed, totalGroups * packedBytesPerGroup))
                 return false;
         } else if (st == kStoreI64) {
             if (!rd.readVec(t.i64, n)) return false;
@@ -1983,6 +2141,8 @@ bool OknnModel::load_memory(const std::uint8_t* bytes, std::size_t size, std::st
         if (error_out) *error_out = "Trailing bytes in .oknn";
         return false;
     }
+    std::vector<std::uint8_t>().swap(inflated);
+    _heapmin();
     impl_ = std::move(m);
     return true;
 }
@@ -1993,12 +2153,21 @@ bool OknnModel::run(const float* input, int n, int c, int h, int w, OknnOutput& 
         if (error_out) *error_out = "Model not loaded or invalid input shape";
         return false;
     }
-    std::lock_guard<std::mutex> lock(impl_->runMutex);
+    std::lock_guard<std::mutex> modelLock(impl_->runMutex);
+    std::lock_guard<std::mutex> poolLock(shared_worker_pool().exec_mutex());
+
+    struct RunCleanupGuard {
+        Impl* imp;
+        ~RunCleanupGuard() noexcept {
+            std::vector<Tensor>().swap(imp->values);
+            std::vector<std::vector<float>>().swap(imp->f32Scratch);
+            std::vector<float>().swap(imp->im2colBuf);
+            shared_worker_pool().trim_all_tls();
+            _heapmin();
+        }
+    } cleanup{impl_.get()};
+
     impl_->values.resize(impl_->numTensors);
-    for (std::uint32_t i = 0; i < impl_->numTensors; ++i) {
-        if (!impl_->isInit[i])
-            impl_->recycleTensor(impl_->values[i]);
-    }
     Tensor& in = impl_->values[impl_->inputId];
     in.dtype = kF32;
     in.storage = kStoreF32;
@@ -2020,12 +2189,8 @@ bool OknnModel::run(const float* input, int n, int c, int h, int w, OknnOutput& 
         }
     }
     Tensor& res = impl_->values[impl_->outputId];
-    out.dims = res.dims;
+    out.dims = std::move(res.dims);
     out.data = std::move(res.f32);
-    for (std::uint32_t i = 0; i < impl_->numTensors; ++i) {
-        if (!impl_->isInit[i])
-            impl_->recycleTensor(impl_->values[i]);
-    }
     return true;
 }
 

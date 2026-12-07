@@ -1,21 +1,25 @@
-"""Compile ONNX graphs into hybrid Q4/Q8 + lossless-compressed .oknn models (OKAPNN01 / OKAPNZ01).
+"""Compile ONNX graphs into byte-shuffled LZMA1 .oknn models (OKAPNL01).
 
 Policy:
-  - Non-OCR (YOLOv8 battle_end.oknn): Q4 group-32 quantization (with RGB stem & tiny regression heads kept in Q8/F32) + lossless zlib-9 OKAPNZ01 wrapper.
-  - PP-OCR (det.oknn & rec.oknn): 100% unchanged Q8 weights + lossless zlib-9 OKAPNZ01 wrapper.
+  - Non-OCR (YOLOv8 battle_end.oknn): Q4 group-64 quantization (with RGB stem & tiny regression heads kept in Q8, depthwise conv weights in F16, 1D biases in F32) + lossless byte-plane shuffle + LZMA1 OKAPNL01 wrapper.
+  - PP-OCR (det.oknn & rec.oknn): 100% unchanged Q8 weights (ocr不变, verified bit-exact SHA-256 round-trip) + lossless byte-plane shuffle + LZMA1 OKAPNL01 wrapper.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import lzma
 import math
-import shutil
 import struct
 import zlib
 from pathlib import Path
 
+import numpy as np
+
 MAGIC = b"OKAPNN01"
 MAGIC_Z = b"OKAPNZ01"
+MAGIC_L = b"OKAPNL01"
 
 DTYPE_F32 = 0
 DTYPE_I64 = 1
@@ -25,8 +29,9 @@ STORAGE_F16 = 1
 STORAGE_Q8_ROW = 2
 STORAGE_I64 = 3
 STORAGE_Q4_GROUP = 4
+STORAGE_Q4_GROUP64 = 5
 
-Q4_GROUP_SIZE = 32
+Q4_GROUP_SIZE = 64
 
 OPCODES = {
     "Conv": 1,
@@ -524,45 +529,39 @@ def _fold_and_lower(opset: int, graph_in: str, graph_out: str, inits: dict[str, 
     }
 
 
-def _pack_q4_group(vals: list[float], rows: int, cols: int) -> bytes:
-    groups_per_row = (cols + Q4_GROUP_SIZE - 1) // Q4_GROUP_SIZE
+def _pack_q4_group(vals: list[float], rows: int, cols: int, group_size: int = Q4_GROUP_SIZE) -> bytes:
+    groups_per_row = (cols + group_size - 1) // group_size
     total_groups = rows * groups_per_row
-    scales_u16 = bytearray(total_groups * 2)
-    packed_u8 = bytearray(total_groups * 16)
-    g_idx = 0
-    for r in range(rows):
-        row_base = r * cols
-        for g in range(groups_per_row):
-            c0 = g * Q4_GROUP_SIZE
-            c1 = min(cols, c0 + Q4_GROUP_SIZE)
-            blk = vals[row_base + c0 : row_base + c1]
-            v_min = min(blk) if blk else 0.0
-            v_max = max(blk) if blk else 0.0
-            s = max(abs(v_min) / 8.0, abs(v_max) / 7.0)
-            if s <= 1e-12:
-                struct.pack_into("<H", scales_u16, g_idx * 2, 0)
-                p_off = g_idx * 16
-                for j in range(16):
-                    packed_u8[p_off + j] = 0x88
-            else:
-                s_bytes = struct.pack("<e", min(s, 65504.0))
-                s_u16 = struct.unpack("<H", s_bytes)[0]
-                s_f32 = _f16_to_f32(s_u16)
-                struct.pack_into("<H", scales_u16, g_idx * 2, s_u16)
-                inv = (1.0 / s_f32) if s_f32 > 0.0 else 0.0
-                nibs = [8] * 32
-                for k, v in enumerate(blk):
-                    qv = int(round(v * inv))
-                    if qv < -8:
-                        qv = -8
-                    elif qv > 7:
-                        qv = 7
-                    nibs[k] = qv + 8
-                p_off = g_idx * 16
-                for j in range(16):
-                    packed_u8[p_off + j] = (nibs[2 * j] & 0x0F) | ((nibs[2 * j + 1] & 0x0F) << 4)
-            g_idx += 1
-    return struct.pack("<II", rows, cols) + bytes(scales_u16) + bytes(packed_u8)
+    pad_cols = groups_per_row * group_size - cols
+    arr = np.asarray(vals, dtype=np.float32).reshape(rows, cols)
+    if pad_cols > 0:
+        arr = np.pad(arr, ((0, 0), (0, pad_cols)), constant_values=0.0)
+    blks = arr.reshape(total_groups, group_size)
+
+    v_min = blks.min(axis=1)
+    v_max = blks.max(axis=1)
+    s = np.maximum(np.abs(v_min) / 8.0, np.abs(v_max) / 7.0)
+    zero_mask = s <= 1e-12
+    s_clipped = np.where(zero_mask, 0.0, np.minimum(s, 65504.0))
+    s_f16 = s_clipped.astype(np.float16)
+    scales_bytes = s_f16.view(np.uint16).tobytes()
+
+    s_f32 = s_f16.astype(np.float32)
+    inv = np.where(s_f32 > 0.0, 1.0 / np.where(s_f32 > 0.0, s_f32, 1.0), 0.0)[:, None]
+    qv = np.clip(np.rint(blks * inv), -8, 7).astype(np.int16) + 8
+    qv[zero_mask, :] = 8
+    nibs = qv.astype(np.uint8).reshape(total_groups, group_size // 2, 2)
+    packed = (nibs[:, :, 0] & 0x0F) | ((nibs[:, :, 1] & 0x0F) << 4)
+    return struct.pack("<II", rows, cols) + scales_bytes + packed.tobytes()
+
+
+def _pack_q8_row(vals: list[float], rows: int, cols: int) -> bytes:
+    arr = np.asarray(vals, dtype=np.float32).reshape(rows, cols)
+    m = np.abs(arr).max(axis=1)
+    scales = np.where(m == 0.0, 0.0, m / 127.0).astype(np.float32)
+    inv = np.where(scales > 0.0, 1.0 / np.where(scales > 0.0, scales, 1.0), 0.0)[:, None]
+    qv = np.clip(np.rint(arr * inv), -127, 127).astype(np.int8)
+    return struct.pack("<II", rows, cols) + scales.tobytes() + qv.tobytes()
 
 
 def _pack_model(compiled: dict, quant: str = "q8") -> bytes:
@@ -588,30 +587,15 @@ def _pack_model(compiled: dict, quant: str = "q8") -> bytes:
             rows, cols = q_shape
             is_rgb_stem_or_tiny_head = (len(vals) < 8192) or (len(dims) == 4 and dims[1] == 3)
             if quant == "q4" and not is_rgb_stem_or_tiny_head:
-                storage = STORAGE_Q4_GROUP
-                payload = _pack_q4_group(vals, rows, cols)
+                storage = STORAGE_Q4_GROUP64
+                payload = _pack_q4_group(vals, rows, cols, Q4_GROUP_SIZE)
             else:
                 storage = STORAGE_Q8_ROW
-                scales: list[float] = []
-                qbytes = bytearray(rows * cols)
-                for r in range(rows):
-                    off = r * cols
-                    row = vals[off : off + cols]
-                    m = max((abs(v) for v in row), default=0.0)
-                    if m == 0.0:
-                        scales.append(0.0)
-                    else:
-                        s = m / 127.0
-                        scales.append(s)
-                        inv = 1.0 / s
-                        for c in range(cols):
-                            qv = int(round(row[c] * inv))
-                            if qv > 127:
-                                qv = 127
-                            elif qv < -127:
-                                qv = -127
-                            qbytes[off + c] = qv & 0xFF
-                payload = struct.pack("<II", rows, cols) + struct.pack(f"<{rows}f", *scales) + bytes(qbytes)
+                payload = _pack_q8_row(vals, rows, cols)
+        elif quant == "q4" and len(dims) >= 2 and len(vals) >= 64:
+            # Multi-dimensional depthwise conv kernels -> lossless-range FP16 (1D biases stay full FP32)
+            storage = STORAGE_F16
+            payload = np.clip(np.asarray(vals, dtype=np.float32), -65504.0, 65504.0).astype(np.float16).tobytes()
         else:
             storage = STORAGE_F32
             payload = struct.pack(f"<{len(vals)}f", *vals) if vals else b""
@@ -643,13 +627,91 @@ def _pack_model(compiled: dict, quant: str = "q8") -> bytes:
     return b"".join(parts)
 
 
-def wrap_lossless_okapnz(raw_blob: bytes) -> bytes:
+def _shuffle_okapnn(raw_blob: bytes, encode: bool) -> bytes:
+    if raw_blob[:8] != MAGIC:
+        raise ValueError("Expected OKAPNN01 header for byte-plane shuffle")
+    _, _num_tensors, _in_id, _out_id, _num_nodes, num_inits = struct.unpack_from("<8sIIIII", raw_blob, 0)
+    pos = 28
+    out = [raw_blob[:28]]
+
+    def xform(count: int, stride: int) -> bytes:
+        nonlocal pos
+        nbytes = count * stride
+        chunk = raw_blob[pos : pos + nbytes]
+        pos += nbytes
+        if count <= 1 or stride not in (2, 4):
+            return chunk
+        arr = np.frombuffer(chunk, dtype=np.uint8)
+        if encode:
+            return arr.reshape(count, stride).T.tobytes()
+        return arr.reshape(stride, count).T.tobytes()
+
+    for _ in range(num_inits):
+        _tid, _dt, st, rank, _pad = struct.unpack_from("<IBBBB", raw_blob, pos)
+        hdr_end = pos + 8 + rank * 8
+        dims = struct.unpack_from(f"<{rank}q", raw_blob, pos + 8) if rank > 0 else ()
+        out.append(raw_blob[pos:hdr_end])
+        pos = hdr_end
+        n = math.prod(dims) if dims else 1
+
+        if st == STORAGE_F32:
+            out.append(xform(n, 4))
+        elif st == STORAGE_F16:
+            out.append(xform(n, 2))
+        elif st == STORAGE_Q8_ROW:
+            q_rows, q_cols = struct.unpack_from("<II", raw_blob, pos)
+            out.append(raw_blob[pos : pos + 8])
+            pos += 8
+            if q_rows * q_cols != n:
+                raise ValueError("Corrupt Q8 shape in OKAPNN01")
+            out.append(xform(q_rows, 4))
+            out.append(raw_blob[pos : pos + n])
+            pos += n
+        elif st in (STORAGE_Q4_GROUP, STORAGE_Q4_GROUP64):
+            q_rows, q_cols = struct.unpack_from("<II", raw_blob, pos)
+            out.append(raw_blob[pos : pos + 8])
+            pos += 8
+            if q_rows * q_cols != n:
+                raise ValueError("Corrupt Q4 shape in OKAPNN01")
+            gsz = 64 if st == STORAGE_Q4_GROUP64 else 32
+            gpr = (q_cols + gsz - 1) // gsz
+            tg = q_rows * gpr
+            pbytes = tg * (gsz >> 1)
+            out.append(xform(tg, 2))
+            out.append(raw_blob[pos : pos + pbytes])
+            pos += pbytes
+        elif st == STORAGE_I64:
+            nbytes = n * 8
+            out.append(raw_blob[pos : pos + nbytes])
+            pos += nbytes
+        else:
+            raise ValueError(f"Unknown storage {st} in OKAPNN01")
+
+    out.append(raw_blob[pos:])
+    res = b"".join(out)
+    if len(res) != len(raw_blob):
+        raise AssertionError("Byte-plane shuffle size mismatch")
+    return res
+
+
+def wrap_lossless_okapnl(raw_blob: bytes) -> tuple[bytes, str]:
     if raw_blob[:8] == MAGIC_Z:
         raw_blob = zlib.decompress(raw_blob[12:])
     if raw_blob[:8] != MAGIC:
         raise ValueError("Expected OKAPNN01 raw model buffer")
-    comp = zlib.compress(raw_blob, level=9)
-    return struct.pack("<8sI", MAGIC_Z, len(raw_blob)) + comp
+    orig_sha = hashlib.sha256(raw_blob).hexdigest()
+    shuffled = _shuffle_okapnn(raw_blob, encode=True)
+    alone = lzma.compress(shuffled, format=lzma.FORMAT_ALONE, preset=9 | lzma.PRESET_EXTREME)
+    prop0 = alone[0]
+    stream = alone[13:]
+
+    # Bit-for-bit round-trip verification
+    recon_shuffled = lzma.decompress(alone[:5] + struct.pack("<Q", len(shuffled)) + stream, format=lzma.FORMAT_ALONE)
+    recon_raw = _shuffle_okapnn(recon_shuffled, encode=False)
+    if recon_raw != raw_blob or hashlib.sha256(recon_raw).hexdigest() != orig_sha:
+        raise AssertionError("Lossless OKAPNL01 round-trip verification failed")
+
+    return struct.pack("<8sIBB", MAGIC_L, len(raw_blob), 1, prop0) + stream, orig_sha
 
 
 def _atomic_write(dst: Path, blob: bytes) -> None:
@@ -665,7 +727,7 @@ def compile_model(onnx_path: Path, oknn_path: Path, quant: str = "q8", compress:
     compiled = _fold_and_lower(opset, graph_in, graph_out, inits, raw_nodes)
     blob = _pack_model(compiled, quant=quant)
     if compress:
-        blob = wrap_lossless_okapnz(blob)
+        blob, _ = wrap_lossless_okapnl(blob)
     _atomic_write(oknn_path, blob)
     return len(blob)
 
@@ -674,30 +736,30 @@ def prepare_all_models(ef_root: Path, okap_root: Path, out_dir: Path) -> dict[st
     out_dir.mkdir(parents=True, exist_ok=True)
     summary: dict[str, int] = {}
 
-    # 1. Non-OCR (YOLOv8 battle_end.oknn): Q4 group-32 quantization + lossless OKAPNZ01
+    # Remove loose ppocrv6_dict.txt from dist/models (now LZMA-packed inside okef.pak as ocr/ppocrv6_dict.txt)
+    loose_dict = out_dir / "ppocrv6_dict.txt"
+    if loose_dict.is_file():
+        loose_dict.unlink()
+
+    # 1. Non-OCR (YOLOv8 battle_end.oknn): Q4 group-64 + F16 depthwise + lossless byte-shuffled LZMA1 OKAPNL01
     yolo_onnx = ef_root / "assets" / "models" / "yolo" / "best.onnx"
     yolo_oknn = out_dir / "battle_end.oknn"
     summary["battle_end.oknn"] = compile_model(yolo_onnx, yolo_oknn, quant="q4", compress=True)
 
-    # 2. PP-OCR (det.oknn & rec.oknn): 100% unchanged Q8 weights + lossless OKAPNZ01 disk compression
+    # 2. PP-OCR (det.oknn & rec.oknn): 100% unchanged Q8 weights + lossless byte-shuffled LZMA1 OKAPNL01
     okap_ocr_dir = okap_root / "build" / "ocr"
     if (okap_ocr_dir / "det.oknn").is_file() and (okap_ocr_dir / "rec.oknn").is_file():
         for fname in ("det.oknn", "rec.oknn"):
             raw_q8 = (okap_ocr_dir / fname).read_bytes()
-            wrapped = wrap_lossless_okapnz(raw_q8)
+            wrapped, sha = wrap_lossless_okapnl(raw_q8)
             dst = out_dir / fname
             _atomic_write(dst, wrapped)
             summary[fname] = len(wrapped)
-        dict_src = okap_ocr_dir / "ppocrv6_dict.txt"
-        dict_dst = out_dir / "ppocrv6_dict.txt"
-        shutil.copy2(dict_src, dict_dst)
-        summary["ppocrv6_dict.txt"] = dict_dst.stat().st_size
+            print(f"  [OCR BIT-EXACT OK] {fname}: Q8 SHA-256={sha[:16]} -> {len(wrapped):,} bytes")
     else:
         ppocr_dir = ef_root / ".venv" / "Lib" / "site-packages" / "onnxocr" / "models" / "ppocrv5"
         summary["det.oknn"] = compile_model(ppocr_dir / "det" / "det.onnx", out_dir / "det.oknn", quant="q8", compress=True)
         summary["rec.oknn"] = compile_model(ppocr_dir / "rec" / "rec.onnx", out_dir / "rec.oknn", quant="q8", compress=True)
-        shutil.copy2(ppocr_dir / "ppocrv5_dict.txt", out_dir / "ppocrv6_dict.txt")
-        summary["ppocrv6_dict.txt"] = (out_dir / "ppocrv6_dict.txt").stat().st_size
 
     return summary
 

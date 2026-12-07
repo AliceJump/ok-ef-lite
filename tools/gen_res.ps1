@@ -6,7 +6,6 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-Add-Type -AssemblyName System.Drawing
 
 function Write-ResRecord {
     param(
@@ -33,22 +32,61 @@ function Write-ResRecord {
 
 $sizes = @(16, 32, 48, 256)
 $pngBlobs = New-Object System.Collections.Generic.List[byte[]]
-$srcImg = [System.Drawing.Image]::FromFile($SourceIcon)
-foreach ($sz in $sizes) {
-    $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-    $g.Clear([System.Drawing.Color]::Transparent)
-    $g.DrawImage($srcImg, 0, 0, $sz, $sz)
-    $g.Dispose()
-    $ms = New-Object System.IO.MemoryStream
-    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-    $pngBlobs.Add($ms.ToArray())
-    $ms.Dispose()
-    $bmp.Dispose()
+$pyExe = "D:\items\project\github_project\ok-end-field-okscript3-skin\.venv\Scripts\python.exe"
+
+if (Test-Path $pyExe) {
+    $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("okef_ico_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+    try {
+        $pyScript = Join-Path $tmpDir "opt_ico.py"
+        $pyCode = @'
+import io
+import sys
+from pathlib import Path
+from PIL import Image
+
+src = Image.open(sys.argv[1]).convert("RGBA")
+out_dir = Path(sys.argv[2])
+for sz in (16, 32, 48, 256):
+    im = src.resize((sz, sz), Image.Resampling.LANCZOS)
+    b0 = io.BytesIO()
+    im.save(b0, format="PNG", optimize=True, compress_level=9)
+    best = b0.getvalue()
+    q = im.quantize(colors=256, method=Image.Quantize.FASTOCTREE)
+    b1 = io.BytesIO()
+    q.save(b1, format="PNG", optimize=True, compress_level=9)
+    if len(b1.getvalue()) < len(best):
+        best = b1.getvalue()
+    (out_dir / f"{sz}.png").write_bytes(best)
+'@
+        [System.IO.File]::WriteAllText($pyScript, $pyCode, [System.Text.Encoding]::UTF8)
+        & $pyExe $pyScript $SourceIcon $tmpDir
+        if ($LASTEXITCODE -ne 0) { throw "Python icon optimizer failed" }
+        foreach ($sz in $sizes) {
+            $pngBlobs.Add([System.IO.File]::ReadAllBytes((Join-Path $tmpDir "$sz.png")))
+        }
+    } finally {
+        Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+    }
+} else {
+    Add-Type -AssemblyName System.Drawing
+    $srcImg = [System.Drawing.Image]::FromFile($SourceIcon)
+    foreach ($sz in $sizes) {
+        $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $g.Clear([System.Drawing.Color]::Transparent)
+        $g.DrawImage($srcImg, 0, 0, $sz, $sz)
+        $g.Dispose()
+        $ms = New-Object System.IO.MemoryStream
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        $pngBlobs.Add($ms.ToArray())
+        $ms.Dispose()
+        $bmp.Dispose()
+    }
+    $srcImg.Dispose()
 }
-$srcImg.Dispose()
 
 $grpMs = New-Object System.IO.MemoryStream
 $grpBw = New-Object System.IO.BinaryWriter($grpMs)

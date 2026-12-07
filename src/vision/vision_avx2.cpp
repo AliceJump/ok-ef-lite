@@ -8,6 +8,7 @@
 #include <shlwapi.h>
 #include <immintrin.h>
 #include <intrin.h>
+#include <malloc.h>
 
 #include <algorithm>
 #include <cmath>
@@ -47,15 +48,6 @@ void FrameBuffer::allocate(int w, int h, std::uint32_t fill) {
 
 namespace {
 
-struct ComScope {
-    HRESULT hr;
-    ComScope() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
-    ~ComScope() {
-        if (SUCCEEDED(hr))
-            CoUninitialize();
-    }
-};
-
 IWICImagingFactory* get_wic_factory() {
     thread_local IWICImagingFactory* tls_fac = nullptr;
     if (!tls_fac) {
@@ -80,7 +72,6 @@ bool decode_wic_decoder(IWICImagingFactory* fac, IWICBitmapDecoder* dec, FrameBu
         frame->Release();
         return false;
     }
-    // GUID_WICPixelFormat32bppBGRA gives straight (unpremultiplied) BGRA32
     HRESULT hr = conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
                                   WICBitmapPaletteTypeCustom);
     if (FAILED(hr)) {
@@ -94,6 +85,72 @@ bool decode_wic_decoder(IWICImagingFactory* fac, IWICBitmapDecoder* dec, FrameBu
     conv->Release();
     frame->Release();
     return SUCCEEDED(hr);
+}
+
+bool decode_oeft_record(const std::uint8_t* rec, std::size_t rec_len, FrameBuffer& out) {
+    if (!rec || rec_len < 5)
+        return false;
+    std::uint16_t w = 0, h = 0;
+    std::memcpy(&w, rec, 2);
+    std::memcpy(&h, rec + 2, 2);
+    const std::uint8_t mode = rec[4];
+    if (w == 0 || h == 0 || w > 4096 || h > 4096)
+        return false;
+    const bool has_alpha = (mode & 0x01u) != 0;
+    const int num_planes = has_alpha ? 4 : 3;
+    const std::size_t row_stride = static_cast<std::size_t>(w) + 1u;
+    const std::size_t plane_bytes = static_cast<std::size_t>(h) * row_stride;
+    if (5u + static_cast<std::size_t>(num_planes) * plane_bytes != rec_len)
+        return false;
+
+    const std::size_t npix = static_cast<std::size_t>(w) * h;
+    std::vector<std::uint8_t> planes[4];
+    for (int p = 0; p < num_planes; ++p) {
+        planes[p].assign(npix, 0);
+        const std::uint8_t* src_p = rec + 5u + static_cast<std::size_t>(p) * plane_bytes;
+        for (int y = 0; y < h; ++y) {
+            const std::uint8_t ftype = src_p[static_cast<std::size_t>(y) * row_stride];
+            const std::uint8_t* frow = src_p + static_cast<std::size_t>(y) * row_stride + 1u;
+            std::uint8_t* cur = planes[p].data() + static_cast<std::size_t>(y) * w;
+            const std::uint8_t* prev = (y > 0) ? (cur - w) : nullptr;
+            for (int x = 0; x < w; ++x) {
+                const int a = (x > 0) ? cur[x - 1] : 0;
+                const int b = prev ? prev[x] : 0;
+                const int c = (prev && x > 0) ? prev[x - 1] : 0;
+                int pred = 0;
+                switch (ftype) {
+                case 0: pred = 0; break;
+                case 1: pred = a; break;
+                case 2: pred = b; break;
+                case 3: pred = (a + b) >> 1; break;
+                case 4: {
+                    const int pv = a + b - c;
+                    const int pa = std::abs(pv - a);
+                    const int pb = std::abs(pv - b);
+                    const int pc = std::abs(pv - c);
+                    pred = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+                    break;
+                }
+                default: return false;
+                }
+                cur[x] = static_cast<std::uint8_t>((frow[x] + pred) & 0xFF);
+            }
+        }
+    }
+
+    out.allocate(w, h, 0);
+    const std::uint8_t* g_pl = planes[0].data();
+    const std::uint8_t* dr_pl = planes[1].data();
+    const std::uint8_t* db_pl = planes[2].data();
+    const std::uint8_t* a_pl = has_alpha ? planes[3].data() : nullptr;
+    for (std::size_t i = 0; i < npix; ++i) {
+        const std::uint32_t g = g_pl[i];
+        const std::uint32_t r = (dr_pl[i] + g) & 0xFFu;
+        const std::uint32_t b = (db_pl[i] + g) & 0xFFu;
+        const std::uint32_t a = a_pl ? a_pl[i] : 255u;
+        out.pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    return true;
 }
 
 inline std::uint8_t pixel_luma(std::uint32_t bgra) noexcept {
@@ -259,8 +316,8 @@ namespace {
 struct PreparedNeedle {
     int w{0}, h{0};
     int valid_count{0};
-    std::vector<float> zero_mean; // Masked zero-mean luma values (0 where alpha < 128)
-    std::vector<float> mask;      // 1.0f where alpha >= 128, 0.0f otherwise
+    std::vector<float> zero_mean;
+    std::vector<float> mask;
     float norm{0.0f};
 };
 
@@ -448,7 +505,6 @@ ArrowHeadingResult detect_arrow_heading(const ImageView& minimap_center, const I
     if (minimap_center.width < arrow_tpl.width || minimap_center.height < arrow_tpl.height)
         return res;
 
-    // Stage 1: Coarse 15-degree search (24 angles)
     double best_angle = 0.0;
     double best_score = -1.0;
     for (int deg = 0; deg < 360; deg += 15) {
@@ -460,7 +516,6 @@ ArrowHeadingResult detect_arrow_heading(const ImageView& minimap_center, const I
         }
     }
 
-    // Stage 2: Fine 1-degree refinement in [best_angle - 14 .. best_angle + 14]
     const int center_deg = static_cast<int>(std::llround(best_angle));
     for (int delta = -14; delta <= 14; ++delta) {
         if (delta == 0)
@@ -485,7 +540,6 @@ CombatHudSnapshot analyze_combat_hud(const ImageView& frame) {
     if (!frame.valid() || frame.width < 320 || frame.height < 180)
         return snap;
 
-    // 1. Skill gauge bar (bottom-center/right Endfield yellow-gold 3-segment skill bar)
     RectI skill_roi = NormBox{0.435, 0.892, 0.130, 0.020}.to_pixels(frame.width, frame.height);
     ImageView sv = frame.subview(skill_roi);
     if (sv.valid()) {
@@ -504,7 +558,6 @@ CombatHudSnapshot analyze_combat_hud(const ImageView& frame) {
         snap.skill_points = std::clamp(3.0 * static_cast<double>(filled_cols) / std::max(1, sv.width), 0.0, 3.0);
     }
 
-    // 2. Link skill (E) icon glow at right-center HUD
     RectI link_roi = NormBox{0.775, 0.720, 0.055, 0.095}.to_pixels(frame.width, frame.height);
     ImageView lv = frame.subview(link_roi);
     if (lv.valid()) {
@@ -521,7 +574,6 @@ CombatHudSnapshot analyze_combat_hud(const ImageView& frame) {
         snap.pulse_active = (total > 0 && glow * 6 >= total);
     }
 
-    // 3. Squad ultimate slots 1..4 (right-side squad HUD)
     for (int i = 0; i < 4; ++i) {
         double ny = 0.25 + i * 0.11;
         RectI uroi = NormBox{0.915, ny, 0.065, 0.085}.to_pixels(frame.width, frame.height);
@@ -540,7 +592,6 @@ CombatHudSnapshot analyze_combat_hud(const ImageView& frame) {
         snap.ult_ready[i] = (total > 0 && ready_px * 12 >= total);
     }
 
-    // 4. Boss / target blood & stagger bar (top-center HUD)
     RectI hp_roi = NormBox{0.340, 0.055, 0.320, 0.022}.to_pixels(frame.width, frame.height);
     ImageView hv = frame.subview(hp_roi);
     if (hv.valid()) {
@@ -634,13 +685,16 @@ bool TemplateBank::init(const PakArchive& pak) {
 
     if (PakView av = pak.find("vision/arrow.png"); av.valid()) {
         wic_decode_memory(av.data, av.size, arrow_);
+        pak.evict_cached("vision/arrow.png");
     }
 
     PakView mv = pak.find("templates_meta.json");
     if (!mv.valid())
         return false;
     JsonVal root;
-    if (!JsonVal::parse(mv.as_string(), root, nullptr) || !root.is_object())
+    const bool parsed = JsonVal::parse(mv.as_string(), root, nullptr) && root.is_object();
+    pak.evict_cached("templates_meta.json");
+    if (!parsed)
         return false;
 
     for (const auto& [k, obj] : root.as_object()) {
@@ -660,6 +714,13 @@ bool TemplateBank::init(const PakArchive& pak) {
         metas_[k] = std::move(m);
     }
     return true;
+}
+
+void TemplateBank::trim_cache() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::unordered_map<std::string, FrameBuffer>().swap(decoded_);
+    std::unordered_map<std::string, FrameBuffer>().swap(scaled_cache_);
+    _heapmin();
 }
 
 std::vector<std::string> TemplateBank::names() const {
@@ -686,12 +747,42 @@ const FrameBuffer* TemplateBank::get_image(std::string_view name) {
         return &it->second;
     if (!pak_)
         return nullptr;
-    PakView pv = pak_->find("templates/" + key + ".png");
+
+    if (decoded_.size() >= 64) {
+        decoded_.clear();
+        scaled_cache_.clear();
+    }
+
+    const std::string vpath = "templates/" + key + ".png";
+    PakView pv = pak_->find(vpath);
     if (!pv.valid())
         return nullptr;
+
     FrameBuffer fb;
-    if (!wic_decode_memory(pv.data, pv.size, fb))
-        return nullptr;
+    if (pv.size == 12 && std::memcmp(pv.data, "OFS1", 4) == 0) {
+        std::uint32_t slice_off = 0, slice_len = 0;
+        std::memcpy(&slice_off, pv.data + 4, 4);
+        std::memcpy(&slice_len, pv.data + 8, 4);
+        PakView sv = pak_->find("templates/solid.oeft");
+        if (!sv.valid() || sv.size <= 9 || std::memcmp(sv.data, "OEFT", 4) != 0)
+            return nullptr;
+        std::uint32_t raw_total = 0;
+        std::memcpy(&raw_total, sv.data + 4, 4);
+        const std::uint8_t prop0 = sv.data[8];
+        const std::size_t need = static_cast<std::size_t>(slice_off) + slice_len;
+        if (slice_len < 5 || need > raw_total || raw_total > 64u * 1024u * 1024u)
+            return nullptr;
+        std::vector<std::uint8_t> solid_prefix;
+        if (!lzma1_decompress(prop0, sv.data + 9, sv.size - 9, solid_prefix, need) || solid_prefix.size() < need)
+            return nullptr;
+        if (!decode_oeft_record(solid_prefix.data() + slice_off, slice_len, fb))
+            return nullptr;
+    } else {
+        const bool ok = wic_decode_memory(pv.data, pv.size, fb);
+        pak_->evict_cached(vpath);
+        if (!ok)
+            return nullptr;
+    }
     return &decoded_.emplace(std::move(key), std::move(fb)).first->second;
 }
 
@@ -723,13 +814,14 @@ MatchHit TemplateBank::find_one(const ImageView& frame, std::string_view templat
             continue;
 
         ImageView needle_view = raw_tpl->view();
-        FrameBuffer temp_scaled;
         if (frame.width != m->ref_w && m->ref_w > 0) {
             const double scale = static_cast<double>(frame.width) / m->ref_w;
             int sw = std::max(4, static_cast<int>(std::llround(raw_tpl->width * scale)));
             int sh = std::max(4, static_cast<int>(std::llround(raw_tpl->height * scale)));
             std::string skey = key + "@" + std::to_string(sw) + "x" + std::to_string(sh);
             std::lock_guard<std::mutex> lock(mutex_);
+            if (scaled_cache_.size() >= 64)
+                scaled_cache_.clear();
             auto sit = scaled_cache_.find(skey);
             if (sit == scaled_cache_.end()) {
                 sit = scaled_cache_.emplace(std::move(skey), resize_bilinear(raw_tpl->view(), sw, sh)).first;

@@ -12,12 +12,12 @@
 
 namespace okef::ui {
 
-// 1. Topmost click-through tactical in-game overlay (detection boxes, heading arrow, bottom-left UID mask)
 class InGameOverlayWindow {
 public:
     InGameOverlayWindow(Win32Device& device, TaskEngine& engine);
     ~InGameOverlayWindow();
 
+    void configure(HINSTANCE hinst, bool enabled) noexcept;
     bool create(HINSTANCE hinst);
     void set_enabled(bool enabled);
     bool is_enabled() const noexcept { return enabled_; }
@@ -30,11 +30,11 @@ private:
 
     Win32Device& device_;
     TaskEngine& engine_;
+    HINSTANCE hinst_{nullptr};
     HWND hwnd_{nullptr};
     bool enabled_{false};
 };
 
-// 2. Floating Endfield Tactical CombatDecisionWindow (live skill gauge, link pulse, ult slots, decision timeline)
 class CombatDecisionWindow {
 public:
     CombatDecisionWindow(D2DResources& d2d, TaskEngine& engine);
@@ -59,7 +59,6 @@ private:
     EndfieldPalette pal_{EndfieldPalette::dark()};
 };
 
-// 3. Modal ConditionalRotationPanel AST Visual Editor (_ConditionListEditDialog + _ConditionEditDialog)
 class RotationAstModal {
 public:
     static bool edit_modal(HINSTANCE hinst, HWND parent, D2DResources& d2d, bool is_dark,

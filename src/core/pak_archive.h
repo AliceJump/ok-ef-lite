@@ -13,6 +13,7 @@
 namespace okef {
 
 inline constexpr std::uint16_t kPakFlagZlib = 0x0001u;
+inline constexpr std::uint16_t kPakFlagLzma = 0x0002u;
 
 #pragma pack(push, 1)
 struct PakHeader {
@@ -54,6 +55,8 @@ struct PakView {
 std::uint64_t fnv1a64(std::string_view s) noexcept;
 std::uint32_t compute_crc32(const void* data, std::size_t len) noexcept;
 bool zlib_decompress(const std::uint8_t* src, std::size_t src_len, std::vector<std::uint8_t>& out, std::size_t expected_raw = 0);
+bool lzma1_decompress(std::uint8_t prop0, const std::uint8_t* src, std::size_t src_len,
+                      std::vector<std::uint8_t>& out, std::size_t out_len);
 
 class PakArchive {
 public:
@@ -71,6 +74,9 @@ public:
     std::uint32_t entry_count() const noexcept { return entry_count_; }
 
     PakView find(std::string_view virtual_path) const noexcept;
+    void evict_cached(std::string_view virtual_path) const noexcept;
+    void evict_all_except(std::string_view keep_virtual_path = {}) const noexcept;
+
     bool verify_all(std::string* error_out = nullptr) const;
     std::vector<std::string_view> list_paths(std::string_view prefix = {}) const;
 

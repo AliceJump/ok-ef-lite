@@ -6,9 +6,6 @@
 
 namespace okef::ui {
 
-// ============================================================================
-// 1. InGameOverlayWindow (Topmost Click-Through Layered ColorKey Overlay)
-// ============================================================================
 InGameOverlayWindow::InGameOverlayWindow(Win32Device& device, TaskEngine& engine)
     : device_(device), engine_(engine) {}
 
@@ -16,14 +13,21 @@ InGameOverlayWindow::~InGameOverlayWindow() {
     destroy();
 }
 
+void InGameOverlayWindow::configure(HINSTANCE hinst, bool enabled) noexcept {
+    hinst_ = hinst;
+    enabled_ = enabled;
+}
+
 bool InGameOverlayWindow::create(HINSTANCE hinst) {
+    if (hinst)
+        hinst_ = hinst;
     if (hwnd_)
         return true;
     static bool reg = false;
     if (!reg) {
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = wnd_proc;
-        wc.hInstance = hinst;
+        wc.hInstance = hinst_;
         wc.lpszClassName = L"OkEfTacticalOverlayWnd";
         wc.hbrBackground = nullptr;
         RegisterClassExW(&wc);
@@ -32,7 +36,7 @@ bool InGameOverlayWindow::create(HINSTANCE hinst) {
     hwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         L"OkEfTacticalOverlayWnd", L"OKEF Overlay", WS_POPUP,
-        0, 0, 100, 100, nullptr, nullptr, hinst, this);
+        0, 0, 100, 100, nullptr, nullptr, hinst_, this);
     if (!hwnd_)
         return false;
     SetLayeredWindowAttributes(hwnd_, RGB(1, 1, 1), 255, LWA_COLORKEY);
@@ -41,8 +45,8 @@ bool InGameOverlayWindow::create(HINSTANCE hinst) {
 
 void InGameOverlayWindow::set_enabled(bool enabled) {
     enabled_ = enabled;
-    if (hwnd_ && !enabled_)
-        ShowWindow(hwnd_, SW_HIDE);
+    if (!enabled_)
+        destroy();
 }
 
 void InGameOverlayWindow::destroy() {
@@ -53,14 +57,19 @@ void InGameOverlayWindow::destroy() {
 }
 
 void InGameOverlayWindow::tick() {
-    if (!hwnd_ || !enabled_)
-        return;
-    GameWindowInfo gw = device_.current_window();
-    if (!gw.connected() || gw.is_minimized) {
-        if (IsWindowVisible(hwnd_))
-            ShowWindow(hwnd_, SW_HIDE);
+    if (!enabled_) {
+        if (hwnd_)
+            destroy();
         return;
     }
+    GameWindowInfo gw = device_.current_window();
+    if (!gw.connected() || gw.is_minimized) {
+        if (hwnd_)
+            destroy();
+        return;
+    }
+    if (!hwnd_ && !create(hinst_))
+        return;
     POINT tl{0, 0};
     ClientToScreen(gw.hwnd, &tl);
     SetWindowPos(hwnd_, HWND_TOPMOST, tl.x, tl.y, gw.client_w, gw.client_h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -140,9 +149,6 @@ LRESULT CALLBACK InGameOverlayWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, L
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// ============================================================================
-// 2. CombatDecisionWindow (Floating Endfield Tactical HUD)
-// ============================================================================
 CombatDecisionWindow::CombatDecisionWindow(D2DResources& d2d, TaskEngine& engine)
     : d2d_(d2d), engine_(engine) {}
 
@@ -185,7 +191,8 @@ bool CombatDecisionWindow::show(HINSTANCE hinst, bool is_dark) {
         }
         hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"OkEfCombatDecisionWnd",
                                 L"OK-EF · 战斗决策监视窗", WS_POPUP,
-                                80, 120, static_cast<int>(380 * (GetDpiForSystem() / 96.0f)), static_cast<int>(330 * (GetDpiForSystem() / 96.0f)), nullptr, nullptr, hinst, this);
+                                80, 120, static_cast<int>(380 * (GetDpiForSystem() / 96.0f)),
+                                static_cast<int>(330 * (GetDpiForSystem() / 96.0f)), nullptr, nullptr, hinst, this);
         if (!hwnd_)
             return false;
     }
@@ -328,9 +335,6 @@ LRESULT CALLBACK CombatDecisionWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, 
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// ============================================================================
-// 3. RotationAstModal (Endfield Tactical Modal AST Editor)
-// ============================================================================
 namespace {
 
 struct AstDialogState {

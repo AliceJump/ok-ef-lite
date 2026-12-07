@@ -46,16 +46,20 @@ public:
                             const JsonVal& nav_cfg, const std::vector<ZiplineNode>& ziplines = {}) const;
 
 private:
-    struct GridMap {
+    struct GridMapMeta {
         std::string name;
+        std::string pak_path;
         int width{0};
         int height{0};
         float origin_x{0.0f};
         float origin_z{0.0f};
         float cell_size{1.0f};
-        std::vector<std::uint8_t> cells; // 0 = unknown, 1 = walkable/free, >=2 = obstacle/wall
+        std::uint32_t raw_size{0};
+        std::uint32_t comp_size{0};
+        bool is_lzma{false};
     };
-    std::unordered_map<std::string, GridMap> grids_;
+    const PakArchive* pak_{nullptr};
+    std::unordered_map<std::string, GridMapMeta> grids_;
 };
 
 struct OverlayBoxItem {
@@ -138,7 +142,6 @@ public:
 
     bool init(const std::filesystem::path& app_root, std::string* err = nullptr);
 
-    // Execution control
     RunStatus status() const noexcept { return status_.load(std::memory_order_acquire); }
     std::string active_task_name() const;
     std::string active_stage_detail() const;
@@ -148,11 +151,9 @@ public:
     void toggle_pause();
     void stop();
 
-    // Background trigger tasks (03 · OPERATIONS -> WORLD)
     bool is_trigger_enabled(std::string_view class_name) const;
     void set_trigger_enabled(std::string_view class_name, bool enabled);
 
-    // Subsystems access
     TemplateBank& templates() noexcept { return templates_; }
     OcrEngine& ocr() noexcept { return ocr_; }
     YoloDetector& yolo() noexcept { return yolo_; }
@@ -162,7 +163,6 @@ public:
     FrameBuffer latest_captured_frame() const;
     JsonVal latest_detected_boxes_json() const;
 
-    // Scripts & Plugins & Expression Runner
     std::vector<ScriptEntry> list_scripts() const;
     bool create_sample_script(std::string_view name, std::string* err = nullptr);
     bool run_script(const std::filesystem::path& path);
@@ -173,7 +173,6 @@ public:
 
     std::string eval_debug_expression(std::string_view expr);
 
-    // Logs
     void log(std::string_view level, std::string_view src, std::string_view msg);
     std::vector<LogEntry> recent_logs(std::size_t max_count = 300) const;
     void clear_logs();

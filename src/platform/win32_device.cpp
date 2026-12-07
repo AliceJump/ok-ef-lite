@@ -1,13 +1,7 @@
 #include "win32_device.h"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#define SECURITY_WIN32
-#include <security.h>
-#include <schannel.h>
 #include <winhttp.h>
 #include <bcrypt.h>
-#include <psapi.h>
 #include <shellapi.h>
 #include <dwmapi.h>
 
@@ -16,9 +10,8 @@
 #include <cwctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
-#include <fstream>
-#include <sstream>
 #include <thread>
 
 namespace okef {
@@ -113,7 +106,6 @@ bool run_process_capture(const std::wstring& cmdline, std::string& stdout_utf8, 
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
-    // Convert ANSI/OEM output from schtasks to UTF-8 if not already valid UTF-8
     int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
     UINT cp = (wlen > 0) ? CP_UTF8 : CP_ACP;
     wlen = MultiByteToWideChar(cp, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
@@ -199,7 +191,6 @@ bool Win32Device::launch_game(const std::wstring& configured_path, std::string* 
     if (!cur.exe_path.empty())
         candidates.emplace_back(cur.exe_path);
 
-    // Standard Hypergryph / Endfield launcher & game install paths
     candidates.emplace_back(LR"(C:\Program Files\Hypergryph Launcher\games\Endfield Game\Endfield.exe)");
     candidates.emplace_back(LR"(D:\Games\Endfield\Endfield.exe)");
     candidates.emplace_back(LR"(D:\Hypergryph Launcher\games\Endfield Game\Endfield.exe)");
@@ -237,7 +228,7 @@ bool Win32Device::capture_print_window(HWND hwnd, int w, int h, FrameBuffer& out
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biHeight = -h;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -251,7 +242,6 @@ bool Win32Device::capture_print_window(HWND hwnd, int w, int h, FrameBuffer& out
         return false;
     }
     HGDIOBJ old = SelectObject(mem_dc, dib);
-    // PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3 (captures DirectX11/12 swapchain without focus!)
     BOOL ok = PrintWindow(hwnd, mem_dc, 3);
     if (!ok)
         ok = BitBlt(mem_dc, 0, 0, w, h, wnd_dc, 0, 0, SRCCOPY);
@@ -318,7 +308,6 @@ bool Win32Device::capture_frame(FrameBuffer& out, std::string* err) {
     if (capture_backend_ == CaptureBackend::BitBlt) {
         ok = capture_bitblt(info.hwnd, info.client_w, info.client_h, out);
     } else {
-        // WGC & PrintWindow(PW_RENDERFULLCONTENT) both capture DWM Direct3D swapchains cleanly without foreground lock
         ok = capture_print_window(info.hwnd, info.client_w, info.client_h, out);
         if (!ok)
             ok = capture_bitblt(info.hwnd, info.client_w, info.client_h, out);
@@ -538,27 +527,31 @@ std::vector<ScheduledTaskEntry> Win32Device::list_scheduled_tasks() {
     std::string csv;
     if (!run_process_capture(L"schtasks.exe /Query /FO CSV /NH", csv))
         return out;
-    std::istringstream iss(csv);
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (line.find("OKEF_") == std::string::npos)
-            continue;
-        // Parse CSV fields: "\OKEF_Daily","2026/...","Ready"
-        std::vector<std::string> cols;
-        bool in_q = false;
-        std::string cur;
-        for (char c : line) {
-            if (c == '"') in_q = !in_q;
-            else if (c == ',' && !in_q) { cols.push_back(cur); cur.clear(); }
-            else if (c != '\r') cur.push_back(c);
+    std::size_t pos = 0;
+    while (pos < csv.size()) {
+        std::size_t nl = csv.find('\n', pos);
+        std::string_view line = (nl == std::string::npos) ? std::string_view(csv).substr(pos)
+                                                          : std::string_view(csv).substr(pos, nl - pos);
+        if (line.find("OKEF_") != std::string_view::npos) {
+            std::vector<std::string> cols;
+            bool in_q = false;
+            std::string cur;
+            for (char c : line) {
+                if (c == '"') in_q = !in_q;
+                else if (c == ',' && !in_q) { cols.push_back(std::move(cur)); cur.clear(); }
+                else if (c != '\r') cur.push_back(c);
+            }
+            cols.push_back(std::move(cur));
+            if (cols.size() >= 3) {
+                std::string tname = cols[0];
+                if (!tname.empty() && tname[0] == '\\')
+                    tname.erase(0, 1);
+                out.push_back({std::move(tname), "DailyTask", std::move(cols[1]), std::move(cols[2])});
+            }
         }
-        cols.push_back(cur);
-        if (cols.size() >= 3) {
-            std::string tname = cols[0];
-            if (!tname.empty() && tname[0] == '\\')
-                tname.erase(0, 1);
-            out.push_back({tname, "DailyTask", cols[1], cols[2]});
-        }
+        if (nl == std::string::npos)
+            break;
+        pos = nl + 1;
     }
     return out;
 }
@@ -704,43 +697,39 @@ bool Win32Device::send_smtp_notification(const JsonVal& email_cfg, std::string_v
         return false;
     }
 
-    // Native PowerShell System.Net.Mail / SmtpClient or Winsock2 SSL fallback:
-    // Note: Windows built-in Schannel/SmtpClient avoids shipping OpenSSL (~4 MB DLLs).
-    // For port 465 implicit SSL, .NET SmtpClient uses STARTTLS on 587 while System.Web.Mail or TcpClient+SslStream works on both 465 & 587!
     std::filesystem::path tmp_body = std::filesystem::temp_directory_path() / "okef_mail_body.html";
-    {
-        std::ofstream ofs(tmp_body, std::ios::binary | std::ios::trunc);
-        ofs.write(html_body.data(), static_cast<std::streamsize>(html_body.size()));
-    }
-    std::string full_subj = prefix + " " + std::string(subject);
-    std::ostringstream ps;
-    ps << "$ErrorActionPreference='Stop';"
-       << "$tc=New-Object System.Net.Sockets.TcpClient('" << host << "'," << port << ");"
-       << "$st=$tc.GetStream();"
-       << "if(" << (port == 465 ? "$true" : "$false") << "){"
-       << "$ssl=New-Object System.Net.Security.SslStream($st,$false);"
-       << "$ssl.AuthenticateAsClient('" << host << "');$io=$ssl}else{$io=$st};"
-       << "$rd=New-Object System.IO.StreamReader($io,[Text.Encoding]::ASCII);"
-       << "$wr=New-Object System.IO.StreamWriter($io,[Text.Encoding]::UTF8);$wr.AutoFlush=$true;"
-       << "$null=$rd.ReadLine();$wr.WriteLine('EHLO okef-lite');"
-       << "while(($l=$rd.ReadLine()) -and $l.Length -ge 4 -and $l[3] -eq '-'){} "
-       << "$wr.WriteLine('AUTH LOGIN');$null=$rd.ReadLine();"
-       << "$wr.WriteLine('" << base64_encode(sender) << "');$null=$rd.ReadLine();"
-       << "$wr.WriteLine('" << base64_encode(auth) << "');$resp=$rd.ReadLine();"
-       << "if(-not $resp.StartsWith('235')){throw $resp};"
-       << "$wr.WriteLine('MAIL FROM:<" << sender << ">');$null=$rd.ReadLine();"
-       << "$wr.WriteLine('RCPT TO:<" << rcpt << ">');$null=$rd.ReadLine();"
-       << "$wr.WriteLine('DATA');$null=$rd.ReadLine();"
-       << "$body=[IO.File]::ReadAllText('" << wide_to_utf8(tmp_body.wstring()) << "',[Text.Encoding]::UTF8);"
-       << "$wr.WriteLine('From: " << sender << "');"
-       << "$wr.WriteLine('To: " << rcpt << "');"
-       << "$wr.WriteLine('Subject: =?UTF-8?B?" << base64_encode(full_subj) << "?=');"
-       << "$wr.WriteLine('MIME-Version: 1.0');"
-       << "$wr.WriteLine('Content-Type: text/html; charset=UTF-8');"
-       << "$wr.WriteLine('');$wr.WriteLine($body);$wr.WriteLine('.');$null=$rd.ReadLine();"
-       << "$wr.WriteLine('QUIT');$tc.Close();";
+    write_file_bytes(tmp_body, html_body);
 
-    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -Command \"" + utf8_to_wide(ps.str()) + L"\"";
+    std::string full_subj = prefix + " " + std::string(subject);
+    std::string ps;
+    ps.reserve(1024);
+    ps += "$ErrorActionPreference='Stop';";
+    ps += "$tc=New-Object System.Net.Sockets.TcpClient('" + host + "'," + std::to_string(port) + ");";
+    ps += "$st=$tc.GetStream();";
+    ps += std::string("if(") + (port == 465 ? "$true" : "$false") + "){";
+    ps += "$ssl=New-Object System.Net.Security.SslStream($st,$false);";
+    ps += "$ssl.AuthenticateAsClient('" + host + "');$io=$ssl}else{$io=$st};";
+    ps += "$rd=New-Object System.IO.StreamReader($io,[Text.Encoding]::ASCII);";
+    ps += "$wr=New-Object System.IO.StreamWriter($io,[Text.Encoding]::UTF8);$wr.AutoFlush=$true;";
+    ps += "$null=$rd.ReadLine();$wr.WriteLine('EHLO okef-lite');";
+    ps += "while(($l=$rd.ReadLine()) -and $l.Length -ge 4 -and $l[3] -eq '-'){} ";
+    ps += "$wr.WriteLine('AUTH LOGIN');$null=$rd.ReadLine();";
+    ps += "$wr.WriteLine('" + base64_encode(sender) + "');$null=$rd.ReadLine();";
+    ps += "$wr.WriteLine('" + base64_encode(auth) + "');$resp=$rd.ReadLine();";
+    ps += "if(-not $resp.StartsWith('235')){throw $resp};";
+    ps += "$wr.WriteLine('MAIL FROM:<" + sender + ">');$null=$rd.ReadLine();";
+    ps += "$wr.WriteLine('RCPT TO:<" + rcpt + ">');$null=$rd.ReadLine();";
+    ps += "$wr.WriteLine('DATA');$null=$rd.ReadLine();";
+    ps += "$body=[IO.File]::ReadAllText('" + wide_to_utf8(tmp_body.wstring()) + "',[Text.Encoding]::UTF8);";
+    ps += "$wr.WriteLine('From: " + sender + "');";
+    ps += "$wr.WriteLine('To: " + rcpt + "');";
+    ps += "$wr.WriteLine('Subject: =?UTF-8?B?" + base64_encode(full_subj) + "?=');";
+    ps += "$wr.WriteLine('MIME-Version: 1.0');";
+    ps += "$wr.WriteLine('Content-Type: text/html; charset=UTF-8');";
+    ps += "$wr.WriteLine('');$wr.WriteLine($body);$wr.WriteLine('.');$null=$rd.ReadLine();";
+    ps += "$wr.WriteLine('QUIT');$tc.Close();";
+
+    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -Command \"" + utf8_to_wide(ps) + L"\"";
     std::string out;
     bool ok = run_process_capture(cmd, out, 30000);
     std::error_code ec;
@@ -768,12 +757,10 @@ bool Win32Device::export_diagnostics_bundle(const std::filesystem::path& app_roo
     std::error_code ec;
     std::filesystem::create_directories(out_bundle_dir, ec);
 
-    // 1. Export sanitized configs (masking SMTP authorization codes & map tokens)
     std::string cfg_err;
     auto cfg_out = out_bundle_dir / "configs_snapshot.json";
     store.export_bundle_json(cfg_out, &cfg_err);
 
-    // 2. Save masked screenshot + _boxes.json sidecar + SHA-256 dedup record
     JsonVal manifest = JsonVal::object();
     manifest.set("timestamp", JsonVal(ts));
     manifest.set("version", JsonVal(store.version()));
@@ -786,24 +773,18 @@ bool Win32Device::export_diagnostics_bundle(const std::filesystem::path& app_roo
             std::string sha = sha256_hex(png.data(), png.size());
             manifest.set("frame_sha256", JsonVal(sha));
             auto img_path = out_bundle_dir / ("frame_" + sha.substr(0, 12) + ".png");
-            std::ofstream ofs(img_path, std::ios::binary);
-            ofs.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+            write_file_bytes(img_path, std::string_view(reinterpret_cast<const char*>(png.data()), png.size()));
 
             auto sidecar = out_bundle_dir / ("frame_" + sha.substr(0, 12) + "_boxes.json");
-            std::ofstream sfs(sidecar, std::ios::binary);
-            std::string btxt = latest_boxes.dump(2);
-            sfs.write(btxt.data(), static_cast<std::streamsize>(btxt.size()));
+            write_file_bytes(sidecar, latest_boxes.dump(2));
         }
     }
 
     auto mf_path = out_bundle_dir / "diagnosis_manifest.json";
-    std::ofstream mfs(mf_path, std::ios::binary);
-    if (!mfs) {
+    if (!write_file_bytes(mf_path, manifest.dump(2))) {
         if (err) *err = "无法写入诊断清单";
         return false;
     }
-    std::string mtxt = manifest.dump(2);
-    mfs.write(mtxt.data(), static_cast<std::streamsize>(mtxt.size()));
     return true;
 }
 

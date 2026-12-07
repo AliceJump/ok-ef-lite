@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -113,5 +114,9 @@ private:
 
 std::wstring utf8_to_wide(std::string_view utf8);
 std::string wide_to_utf8(std::wstring_view wide);
+
+// Zero-<iostream>/<fstream> native Win32 file helpers
+bool read_file_bytes(const std::filesystem::path& path, std::string& out);
+bool write_file_bytes(const std::filesystem::path& path, std::string_view data, bool append = false);
 
 } // namespace okef

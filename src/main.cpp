@@ -9,10 +9,10 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <malloc.h>
 
 #include <cstdio>
 #include <filesystem>
-#include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,11 +58,15 @@ int run_self_test(const std::filesystem::path& app_dir, okef::PakArchive& pak,
         std::fprintf(stderr, "[FAIL] YOLOv8 battle_end.oknn failed: %s\n", err.c_str());
         return 5;
     }
+    // Unload YOLO weights before loading OCR so only active sub-task models reside in memory
+    engine.yolo().unload();
+
     auto ocr_res = engine.ocr().recognize_single_line(dummy.view().subview({20, 20, 240, 48}), &err);
     if (!err.empty()) {
         std::fprintf(stderr, "[FAIL] PP-OCR rec.oknn failed: %s\n", err.c_str());
         return 6;
     }
+    engine.ocr().unload();
 
     auto maps = engine.nav().available_maps();
     if (maps.empty()) {
@@ -77,7 +81,7 @@ int run_self_test(const std::filesystem::path& app_dir, okef::PakArchive& pak,
     std::printf("  Tasks         : %zu tasks, %zu global configs\n", store.tasks().size(), store.global_configs().size());
     std::printf("  Templates     : %zu pre-cropped COCO templates\n", engine.templates().names().size());
     std::printf("  Nav Grids     : %zu maps (sample A* expanded=%d)\n", maps.size(), nav_plan.expanded_nodes);
-    std::printf("  Neural Engine : YOLOv8 battle_end.oknn + PP-OCR det/rec.oknn AVX2 Q8 OK (detections=%zu, ocr_len=%zu)\n",
+    std::printf("  Neural Engine : YOLOv8 Q4 + PP-OCR Q8 AVX2 OK (detections=%zu, ocr_len=%zu)\n",
                 yolo_res.size(), ocr_res.text.size());
     std::fflush(stdout);
     return 0;
@@ -169,6 +173,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         CoUninitialize();
         return 1;
     }
+    pak.evict_all_except("fonts/Saira.ttf");
 
     if (flag_self_test) {
         int rc = run_self_test(app_dir, pak, store, engine);
@@ -204,6 +209,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         CoUninitialize();
         return 1;
     }
+    pak.evict_all_except("fonts/Saira.ttf");
+
     if (!cli_task.empty()) {
         engine.start_task(cli_task);
     }

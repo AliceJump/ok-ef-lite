@@ -65,12 +65,12 @@ struct MatchHit {
 
 struct ArrowHeadingResult {
     bool valid{false};
-    double angle_deg{0.0}; // 0=East/Right or North-up game convention: 0=Up(North), clockwise 0..360
+    double angle_deg{0.0};
     double score{0.0};
 };
 
 struct CombatHudSnapshot {
-    double skill_points{0.0}; // 0.0 .. 3.0
+    double skill_points{0.0};
     bool link_ready{false};
     bool ult_ready[4]{false, false, false, false};
     bool pulse_active{false};
@@ -110,6 +110,7 @@ struct TemplateMeta {
 class TemplateBank {
 public:
     bool init(const PakArchive& pak);
+    void trim_cache() noexcept;
 
     std::vector<std::string> names() const;
     const TemplateMeta* meta(std::string_view name) const;

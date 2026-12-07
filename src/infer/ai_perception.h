@@ -43,6 +43,7 @@ public:
 private:
     mutable std::mutex mutex_;
     std::filesystem::path models_dir_;
+    const PakArchive* pak_{nullptr};
     OknnModel det_;
     OknnModel rec_;
     std::vector<std::string> dict_; // index 0 = blank, 1..N = glyphs, last = " "

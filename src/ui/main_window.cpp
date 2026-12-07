@@ -100,6 +100,7 @@ MainWindow::~MainWindow() {
     setup_tray_icon(false);
     if (hwnd_)
         UnregisterHotKey(hwnd_, kHotkeyId);
+    if (icon_bmp_) { icon_bmp_->Release(); icon_bmp_ = nullptr; }
     if (brush_) { brush_->Release(); brush_ = nullptr; }
     if (rt_) { rt_->Release(); rt_ = nullptr; }
     combat_wnd_.destroy();
@@ -151,6 +152,7 @@ bool MainWindow::create_and_show(HINSTANCE hinst, int cmd_show) {
     hinst_ = hinst;
     if (!d2d_.init(pak_))
         return false;
+    pak_.evict_all_except("fonts/Saira.ttf");
 
     JsonVal basic = store_.get_global_config("Basic Options");
     const bool is_dark = (basic.get("界面主题").as_string() != "Light");
@@ -191,8 +193,7 @@ bool MainWindow::create_and_show(HINSTANCE hinst, int cmd_show) {
     BOOL dark_mode = is_dark ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd_, 20, &dark_mode, sizeof(dark_mode));
 
-    overlay_wnd_.create(hinst);
-    overlay_wnd_.set_enabled(basic.get("显示局内战术覆盖层").as_bool(true));
+    overlay_wnd_.configure(hinst, basic.get("显示局内战术覆盖层").as_bool(true));
     device_.refresh_game_window();
 
     rebuild_hotkey();
@@ -266,12 +267,18 @@ void MainWindow::tick_animations() {
     for (const auto& z : zones_) {
         if (!z.is_action_btn)
             continue;
-        float cur = btn_wipe_[z.id];
+        auto it = btn_wipe_.find(z.id);
+        float cur = (it != btn_wipe_.end()) ? it->second : 0.0f;
         float target = (z.id == hovered_zone_id_) ? 1.0f : 0.0f;
         if (std::fabs(cur - target) > 0.002f) {
             if (cur < target) cur = std::min(target, cur + step);
             else cur = std::max(target, cur - step);
-            btn_wipe_[z.id] = cur;
+            if (cur <= 0.002f && target == 0.0f) {
+                if (it != btn_wipe_.end())
+                    btn_wipe_.erase(it);
+            } else {
+                btn_wipe_[z.id] = cur;
+            }
             dirty = true;
         }
     }
@@ -314,6 +321,7 @@ void MainWindow::paint_hwnd() {
     rt_->BeginDraw();
     render_scene(rt_, brush_, static_cast<float>(w) / sc, static_cast<float>(h) / sc);
     if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
+        if (icon_bmp_) { icon_bmp_->Release(); icon_bmp_ = nullptr; }
         if (brush_) { brush_->Release(); brush_ = nullptr; }
         rt_->Release();
         rt_ = nullptr;
@@ -392,6 +400,8 @@ bool MainWindow::render_headless_previews(const std::filesystem::path& out_dir) 
     switch_workspace(3, 2);
     bool ok5 = save_shot(out_dir / "05_templates_dark.png", 1440, 900);
 
+    engine_.templates().trim_cache();
+    pak_.evict_all_except("fonts/Saira.ttf");
     return ok1 && ok2 && ok3 && ok4 && ok5;
 }
 
@@ -464,8 +474,14 @@ void MainWindow::render_sidebar(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
     d2d_.fill_cut_rect(rt, br, icon_r, 7.0f, pal_.panel);
     d2d_.stroke_cut_rect(rt, br, icon_r, 7.0f, pal_.border, 1.0f);
     if (!d2d_.app_icon_frame().empty()) {
-        if (ID2D1Bitmap* ibmp = d2d_.create_bitmap_from_frame(rt, d2d_.app_icon_frame().view())) {
-            rt->DrawBitmap(ibmp, D2D1::RectF(icon_r.left + 3.f, icon_r.top + 3.f, icon_r.right - 3.f, icon_r.bottom - 3.f));
+        const D2D1_RECT_F dst_r = D2D1::RectF(icon_r.left + 3.f, icon_r.top + 3.f, icon_r.right - 3.f, icon_r.bottom - 3.f);
+        if (rt == rt_) {
+            if (!icon_bmp_)
+                icon_bmp_ = d2d_.create_bitmap_from_frame(rt, d2d_.app_icon_frame().view());
+            if (icon_bmp_)
+                rt->DrawBitmap(icon_bmp_, dst_r);
+        } else if (ID2D1Bitmap* ibmp = d2d_.create_bitmap_from_frame(rt, d2d_.app_icon_frame().view())) {
+            rt->DrawBitmap(ibmp, dst_r);
             ibmp->Release();
         }
     } else {
@@ -1183,8 +1199,8 @@ void MainWindow::render_ws_system(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* b
 
         std::wstring spec_lines =
             L"• 运行时裁剪：彻底移除 Python 3.12 + PySide6 + QtWebEngine (~180MB) + OpenVINO (~320MB) + ONNXRuntime + OpenCV\n"
-            L"• 推理引擎：纯 C++20 AVX2+FMA Q8 量化引擎 (.oknn) — YOLOv8 battle_end (9.29 MB) + PP-OCR det/rec (7.86 MB) 按需加载与空闲卸载\n"
-            L"• 资产映射：CreateFileMappingW 零拷贝 okef.pak — 预裁剪 297 项 COCO 模板、内嵌 Saira 战术字体、全部任务配置与导航网格\n"
+            L"• 推理引擎：纯 C++20 AVX2+FMA 量化引擎 (.oknn) — YOLOv8 Q4 + PP-OCR Q8 无损字节洗牌 LZMA 按需加载与即时回收\n"
+            L"• 资产映射：CreateFileMappingW 零拷贝 okef.pak — 固实无损 297 项 COCO 模板、内嵌 Saira 战术字体与稀疏分页 A* 导航\n"
             L"• 界面还原：Direct2D 1.3 + DirectWrite 1:1 复刻 Endfield Tactical UI (Tri-Strip、280ms 信号黄擦除按钮、等高线、战术抽屉)";
         d2d_.draw_text(rt, br, spec_lines, d2d_.fmt_mono(),
                        D2D1::RectF(card.left + 20.f, card.top + 80.f, card.right - 20.f, card.top + 195.f), pal_.muted,
@@ -1707,8 +1723,8 @@ void MainWindow::render_ws_developer(ID2D1RenderTarget* rt, ID2D1SolidColorBrush
         std::swprintf(diag_txt, 512,
                       L"okef.pak 内存映射状态: OPEN (%zu KB, %u 项资产, CRC32 校验就绪)\n"
                       L"任务架构加载: %zu 项业务/调试任务 + %zu 组全局配置\n"
-                      L"模板与网格: %zu 项预裁剪 COCO 模板 + %zu 张压缩导航网格 (.efgrid)\n"
-                      L"神经网络引擎: Zero-DLL AVX2 Q8 (.oknn) · OCR=%ls · YOLOv8=%ls",
+                      L"模板与网格: %zu 项固实无损 COCO 模板 + %zu 张按需导航网格 (.efgrid)\n"
+                      L"神经网络引擎: Zero-DLL AVX2 Q4/Q8 (.oknn) · OCR=%ls · YOLOv8=%ls",
                       pak_.file_size() / 1024, pak_.entry_count(),
                       store_.tasks().size(), store_.global_configs().size(),
                       engine_.templates().names().size(), engine_.nav().available_maps().size(),
@@ -1864,7 +1880,9 @@ void MainWindow::render_ws_developer(ID2D1RenderTarget* rt, ID2D1SolidColorBrush
         zones_.push_back({"tool_unload", b1, true, [this]() {
             engine_.ocr().unload();
             engine_.yolo().unload();
-            toast_banner_ = "已释放 PP-OCR 与 YOLOv8 推理权重内存";
+            engine_.templates().trim_cache();
+            pak_.evict_all_except("fonts/Saira.ttf");
+            toast_banner_ = "已释放 PP-OCR、YOLOv8 与模板缓存内存";
             toast_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
             if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         }, {}});

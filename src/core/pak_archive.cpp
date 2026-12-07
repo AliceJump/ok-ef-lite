@@ -4,6 +4,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <malloc.h>
 
 #include <algorithm>
 #include <array>
@@ -284,6 +285,186 @@ bool zlib_decompress(const std::uint8_t* src, std::size_t src_len, std::vector<s
     return inflate_raw(src, src_len, out);
 }
 
+bool lzma1_decompress(std::uint8_t prop0, const std::uint8_t* src, std::size_t src_len,
+                      std::vector<std::uint8_t>& out, std::size_t out_len) {
+    out.clear();
+    if (out_len == 0)
+        return true;
+    if (!src || src_len < 5)
+        return false;
+    unsigned d = prop0;
+    if (d >= 9 * 5 * 5)
+        return false;
+    const unsigned lc = d % 9;
+    d /= 9;
+    const unsigned lp = d % 5;
+    const unsigned pb = d / 5;
+
+    constexpr std::uint32_t kTopValue = 1u << 24;
+    constexpr int kBitModelTotal = 2048;
+    constexpr int kNumMoveBits = 5;
+
+    std::vector<std::uint16_t> is_match(12u << pb, 1024), is_rep(12, 1024), is_rep_g0(12, 1024),
+        is_rep_g1(12, 1024), is_rep_g2(12, 1024), is_rep0_long(12u << pb, 1024),
+        pos_slot(4 * 64, 1024), spec_pos(115, 1024), align_prob(16, 1024),
+        lit_probs(static_cast<std::size_t>(0x300) << (lc + lp), 1024);
+
+    struct LenDec {
+        std::uint16_t choice{1024}, choice2{1024};
+        std::vector<std::uint16_t> low, mid, high;
+        explicit LenDec(unsigned p)
+            : low(static_cast<std::size_t>(8) << p, 1024),
+              mid(static_cast<std::size_t>(8) << p, 1024),
+              high(256, 1024) {}
+    } len_dec(pb), rep_len_dec(pb);
+
+    std::size_t spos = 0;
+    auto rd_byte = [&]() noexcept -> std::uint8_t { return spos < src_len ? src[spos++] : 0; };
+    if (rd_byte() != 0)
+        return false;
+    std::uint32_t range = 0xFFFFFFFFu, code = 0;
+    for (int i = 0; i < 4; ++i)
+        code = (code << 8) | rd_byte();
+
+    auto norm = [&]() noexcept {
+        if (range < kTopValue) {
+            range <<= 8;
+            code = (code << 8) | rd_byte();
+        }
+    };
+    auto dec_bit = [&](std::uint16_t& prob) noexcept -> unsigned {
+        norm();
+        const std::uint32_t bound = (range >> 11) * prob;
+        if (code < bound) {
+            range = bound;
+            prob = static_cast<std::uint16_t>(prob + ((kBitModelTotal - prob) >> kNumMoveBits));
+            return 0;
+        }
+        range -= bound;
+        code -= bound;
+        prob = static_cast<std::uint16_t>(prob - (prob >> kNumMoveBits));
+        return 1;
+    };
+    auto tree_dec = [&](std::uint16_t* probs, int num_bits) noexcept -> unsigned {
+        unsigned m = 1;
+        for (int i = 0; i < num_bits; ++i)
+            m = (m << 1) | dec_bit(probs[m]);
+        return m - (1u << num_bits);
+    };
+    auto rev_tree_dec = [&](std::uint16_t* probs, int num_bits) noexcept -> unsigned {
+        unsigned m = 1, sym = 0;
+        for (int i = 0; i < num_bits; ++i) {
+            const unsigned bit = dec_bit(probs[m]);
+            m = (m << 1) | bit;
+            sym |= (bit << i);
+        }
+        return sym;
+    };
+    auto dec_len = [&](LenDec& ld, unsigned pos_state) noexcept -> unsigned {
+        if (dec_bit(ld.choice) == 0)
+            return tree_dec(&ld.low[pos_state << 3], 3);
+        if (dec_bit(ld.choice2) == 0)
+            return 8 + tree_dec(&ld.mid[pos_state << 3], 3);
+        return 16 + tree_dec(ld.high.data(), 8);
+    };
+
+    out.reserve(out_len);
+    const unsigned pos_mask = (1u << pb) - 1u;
+    const unsigned lp_mask = (1u << lp) - 1u;
+    unsigned state = 0;
+    std::size_t rep0 = 1, rep1 = 1, rep2 = 1, rep3 = 1;
+
+    while (out.size() < out_len) {
+        const unsigned pos_state = static_cast<unsigned>(out.size()) & pos_mask;
+        if (dec_bit(is_match[(state << pb) + pos_state]) == 0) {
+            const std::uint8_t prev_b = out.empty() ? 0 : out.back();
+            const std::size_t lit_st = ((out.size() & lp_mask) << lc) + (prev_b >> (8 - lc));
+            std::uint16_t* probs = &lit_probs[static_cast<std::size_t>(0x300) * lit_st];
+            unsigned sym = 1;
+            if (state >= 7) {
+                unsigned match_b = (out.size() >= rep0) ? out[out.size() - rep0] : 0;
+                do {
+                    const unsigned match_bit = (match_b >> 7) & 1u;
+                    match_b <<= 1;
+                    const unsigned bit = dec_bit(probs[((1 + match_bit) << 8) + sym]);
+                    sym = (sym << 1) | bit;
+                    if (match_bit != bit)
+                        break;
+                } while (sym < 0x100);
+            }
+            while (sym < 0x100)
+                sym = (sym << 1) | dec_bit(probs[sym]);
+            out.push_back(static_cast<std::uint8_t>(sym & 0xFFu));
+            state = (state < 4) ? 0 : (state < 10 ? state - 3 : state - 6);
+        } else {
+            unsigned len = 0;
+            if (dec_bit(is_rep[state]) != 0) {
+                if (dec_bit(is_rep_g0[state]) == 0) {
+                    if (dec_bit(is_rep0_long[(state << pb) + pos_state]) == 0) {
+                        if (out.size() < rep0)
+                            return false;
+                        state = state < 7 ? 9 : 11;
+                        out.push_back(out[out.size() - rep0]);
+                        continue;
+                    }
+                } else {
+                    std::size_t dist = 0;
+                    if (dec_bit(is_rep_g1[state]) == 0) {
+                        dist = rep1;
+                    } else {
+                        if (dec_bit(is_rep_g2[state]) == 0) {
+                            dist = rep2;
+                        } else {
+                            dist = rep3;
+                            rep3 = rep2;
+                        }
+                        rep2 = rep1;
+                    }
+                    rep1 = rep0;
+                    rep0 = dist;
+                }
+                len = dec_len(rep_len_dec, pos_state) + 2;
+                state = state < 7 ? 8 : 11;
+            } else {
+                rep3 = rep2;
+                rep2 = rep1;
+                rep1 = rep0;
+                len = dec_len(len_dec, pos_state) + 2;
+                state = state < 7 ? 7 : 10;
+                const unsigned pslot = tree_dec(&pos_slot[(len - 2 < 4 ? len - 2 : 3) * 64], 6);
+                if (pslot < 4) {
+                    rep0 = pslot + 1;
+                } else {
+                    const int direct_bits = static_cast<int>((pslot >> 1) - 1);
+                    std::size_t dist = (2u | (pslot & 1u));
+                    if (pslot < 14) {
+                        dist <<= direct_bits;
+                        dist += rev_tree_dec(&spec_pos[dist - pslot], direct_bits);
+                    } else {
+                        for (int i = 0; i < direct_bits - 4; ++i) {
+                            norm();
+                            range >>= 1;
+                            code -= range;
+                            const std::uint32_t t = 0u - (code >> 31);
+                            code += range & t;
+                            dist = (dist << 1) + (t + 1u);
+                        }
+                        dist <<= 4;
+                        dist += rev_tree_dec(align_prob.data(), 4);
+                    }
+                    rep0 = dist + 1;
+                }
+            }
+            if (rep0 == 0 || rep0 > out.size())
+                return false;
+            const std::size_t copy_n = len < (out_len - out.size()) ? len : (out_len - out.size());
+            for (std::size_t i = 0; i < copy_n; ++i)
+                out.push_back(out[out.size() - rep0]);
+        }
+    }
+    return true;
+}
+
 PakArchive::~PakArchive() {
     close();
 }
@@ -396,16 +577,23 @@ PakView PakArchive::find(std::string_view virtual_path) const noexcept {
         if (p == virtual_path) {
             if (e.data_offset + e.stored_size > file_size_)
                 return {};
-            if ((e.flags & kPakFlagZlib) != 0) {
+            if ((e.flags & (kPakFlagZlib | kPakFlagLzma)) != 0) {
                 try {
                     std::lock_guard<std::mutex> lk(inflate_mu_);
                     auto it = inflated_cache_.find(i);
                     if (it == inflated_cache_.end()) {
                         auto buf = std::make_unique<std::vector<std::uint8_t>>();
-                        if (!zlib_decompress(base_ + e.data_offset, e.stored_size, *buf, e.raw_size) ||
-                            buf->size() != e.raw_size) {
-                            return {};
+                        bool ok = false;
+                        if ((e.flags & kPakFlagLzma) != 0) {
+                            if (e.stored_size >= 6) {
+                                ok = lzma1_decompress(*(base_ + e.data_offset), base_ + e.data_offset + 1,
+                                                      e.stored_size - 1, *buf, e.raw_size);
+                            }
+                        } else {
+                            ok = zlib_decompress(base_ + e.data_offset, e.stored_size, *buf, e.raw_size);
                         }
+                        if (!ok || buf->size() != e.raw_size)
+                            return {};
                         it = inflated_cache_.emplace(i, std::move(buf)).first;
                     }
                     return PakView{it->second->data(), it->second->size(), e.crc32, p};
@@ -417,6 +605,40 @@ PakView PakArchive::find(std::string_view virtual_path) const noexcept {
         }
     }
     return {};
+}
+
+void PakArchive::evict_cached(std::string_view virtual_path) const noexcept {
+    if (!base_ || !entries_ || entry_count_ == 0)
+        return;
+    const std::uint64_t target = fnv1a64(virtual_path);
+    std::uint32_t lo = 0, hi = entry_count_;
+    while (lo < hi) {
+        const std::uint32_t mid = lo + (hi - lo) / 2;
+        if (entries_[mid].path_hash < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (std::uint32_t i = lo; i < entry_count_ && entries_[i].path_hash == target; ++i) {
+        if (entry_path(entries_[i]) == virtual_path) {
+            std::lock_guard<std::mutex> lk(inflate_mu_);
+            inflated_cache_.erase(i);
+            return;
+        }
+    }
+}
+
+void PakArchive::evict_all_except(std::string_view keep_virtual_path) const noexcept {
+    std::lock_guard<std::mutex> lk(inflate_mu_);
+    for (auto it = inflated_cache_.begin(); it != inflated_cache_.end();) {
+        if (!keep_virtual_path.empty() && it->first < entry_count_ &&
+            entry_path(entries_[it->first]) == keep_virtual_path) {
+            ++it;
+        } else {
+            it = inflated_cache_.erase(it);
+        }
+    }
+    _heapmin();
 }
 
 bool PakArchive::verify_all(std::string* error_out) const {

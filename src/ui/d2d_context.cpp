@@ -39,13 +39,11 @@ void D2DResources::shutdown() noexcept {
         }
     }
     safe_release(mem_font_loader_);
-    if (gdi_font_handle_) {
-        RemoveFontMemResourceEx(gdi_font_handle_);
-        gdi_font_handle_ = nullptr;
-    }
     safe_release(dwrite_factory_);
     safe_release(wic_factory_);
     safe_release(d2d_factory_);
+    std::vector<std::uint32_t>().swap(icon_frame_.pixels);
+    icon_frame_.width = icon_frame_.height = 0;
 }
 
 bool D2DResources::init(const PakArchive& pak) {
@@ -61,19 +59,15 @@ bool D2DResources::init(const PakArchive& pak) {
     }
     CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory_));
 
-    // Load bundled icons/icon.png from okef.pak
     if (PakView iv = pak.find("icons/icon.png"); iv.valid()) {
         wic_decode_memory(iv.data, iv.size, icon_frame_);
+        pak.evict_cached("icons/icon.png");
     }
 
-    // Load bundled fonts/Saira.ttf directly from memory-mapped okef.pak via IDWriteFactory5!
+    // Load bundled fonts/Saira.ttf via DirectWrite IDWriteInMemoryFontFileLoader (zero GDI duplicate copy)
     const wchar_t* field_family = L"Segoe UI";
     IDWriteFontCollection* field_coll = nullptr;
     if (PakView fv = pak.find("fonts/Saira.ttf"); fv.valid()) {
-        DWORD num_fonts = 0;
-        gdi_font_handle_ = AddFontMemResourceEx(const_cast<std::uint8_t*>(fv.data),
-                                                static_cast<DWORD>(fv.size), nullptr, &num_fonts);
-
         IDWriteFactory5* dw5 = nullptr;
         if (SUCCEEDED(dwrite_factory_->QueryInterface(__uuidof(IDWriteFactory5), reinterpret_cast<void**>(&dw5))) && dw5) {
             if (SUCCEEDED(dw5->CreateInMemoryFontFileLoader(&mem_font_loader_)) && mem_font_loader_) {
@@ -133,9 +127,6 @@ bool D2DResources::init(const PakArchive& pak) {
     make_fmt(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, 11.5f, &fmt_caption_);
     make_fmt(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, 12.0f, &fmt_mono_, false);
 
-    // Build closed cubic Bezier topographic base loop from EndfieldPrimitives.py paint_contours:
-    // (450,110) -> (610,90; 770,180; 790,320) -> (810,470; 680,590; 510,600)
-    // -> (350,610; 190,540; 150,400) -> (110,250; 290,130; 450,110)
     if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&contour_geom_)) && contour_geom_) {
         ID2D1GeometrySink* sink = nullptr;
         if (SUCCEEDED(contour_geom_->Open(&sink)) && sink) {
@@ -231,7 +222,6 @@ void D2DResources::paint_contours(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* b
     const float ch = canvas_rect.bottom - canvas_rect.top;
     const D2D1_POINT_2F base_center = D2D1::Point2F(470.0f, 355.0f);
 
-    // Cluster 1: Top-right (8 rings, angle=4*i, scale=0.06 + 0.16*i)
     const float tr_cx = canvas_rect.left + cw * 0.86f;
     const float tr_cy = canvas_rect.top + 115.0f;
     for (int i = 0; i < 8; ++i) {
@@ -245,7 +235,6 @@ void D2DResources::paint_contours(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* b
         rt->DrawGeometry(contour_geom_, br, 1.0f);
     }
 
-    // Cluster 2: Bottom-left (5 rings, angle=-6*i, scale=0.10 + 0.20*i)
     const float bl_cx = canvas_rect.left + 110.0f;
     const float bl_cy = canvas_rect.top + ch * 0.86f;
     for (int i = 0; i < 5; ++i) {
@@ -346,7 +335,6 @@ void D2DResources::draw_action_button(ID2D1RenderTarget* rt, ID2D1SolidColorBrus
         stroke_cut_rect(rt, br, r, cut, with_alpha(pal.on_signal, 0.25f), 1.0f);
     }
 
-    // Split-clip foreground painting: left wiped half draws wipe_fg (#161616), right unwiped half draws base_fg!
     if (wt <= 0.002f) {
         draw_text(rt, br, text, fmt, r, base_fg, DWRITE_TEXT_ALIGNMENT_CENTER);
     } else if (wt >= 0.998f) {
@@ -389,7 +377,6 @@ float D2DResources::draw_kv_tag(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br,
 
 void D2DResources::draw_switch(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& r,
                                bool checked, bool hovered, const EndfieldPalette& pal) const {
-    // 0px sharp rectangular switch: #FFFA00 track + #161616 square knob when ON; chip/border + muted knob when OFF
     br->SetColor(checked ? pal.signal : (hovered ? pal.hover : pal.chip));
     rt->FillRectangle(r, br);
     br->SetColor(checked ? with_alpha(pal.on_signal, 0.35f) : (hovered ? pal.border_hover : pal.border));
@@ -433,7 +420,6 @@ void D2DResources::draw_reticle_icon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush
     const float cy = (r.top + r.bottom) * 0.5f;
     const float s = 5.5f, arm = 3.2f;
     br->SetColor(col);
-    // 4 tactical corner brackets
     rt->DrawLine(D2D1::Point2F(cx - s, cy - s), D2D1::Point2F(cx - s + arm, cy - s), br, 1.3f);
     rt->DrawLine(D2D1::Point2F(cx - s, cy - s), D2D1::Point2F(cx - s, cy - s + arm), br, 1.3f);
     rt->DrawLine(D2D1::Point2F(cx + s, cy - s), D2D1::Point2F(cx + s - arm, cy - s), br, 1.3f);
@@ -474,7 +460,6 @@ float D2DResources::measure_text_width(std::wstring_view text, IDWriteTextFormat
 ID2D1Bitmap* D2DResources::create_bitmap_from_frame(ID2D1RenderTarget* rt, const ImageView& img) const {
     if (!rt || !img.valid())
         return nullptr;
-    // Premultiply BGRA for Direct2D alpha blending
     std::vector<std::uint32_t> premul(static_cast<std::size_t>(img.width) * img.height);
     for (int y = 0; y < img.height; ++y) {
         const auto* srow = img.pixels + static_cast<std::ptrdiff_t>(y) * img.stride;

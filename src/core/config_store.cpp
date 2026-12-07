@@ -8,8 +8,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
 #include <unordered_set>
 
 namespace okef {
@@ -87,7 +85,9 @@ bool AppConfigStore::init(const PakArchive& pak, const std::filesystem::path& co
         return false;
     }
     JsonVal root;
-    if (!JsonVal::parse(mv.as_string(), root, error_out))
+    const bool parsed = JsonVal::parse(mv.as_string(), root, error_out);
+    pak.evict_cached("manifest.json");
+    if (!parsed)
         return false;
 
     version_ = root.get("version").is_string() ? root.get("version").as_string() : "v2.4.12";
@@ -100,10 +100,10 @@ bool AppConfigStore::init(const PakArchive& pak, const std::filesystem::path& co
             daily_fixed_order_.push_back(item.as_string());
     }
 
-    // World areas from data/world_map.json if available
     world_areas_.clear();
     if (PakView wmv = pak.find("data/world_map.json"); wmv.valid()) {
         JsonVal wm = JsonVal::parse_or_null(wmv.as_string());
+        pak.evict_cached("data/world_map.json");
         if (wm.is_object()) {
             for (const auto& kv : wm.as_object())
                 world_areas_.push_back(kv.first);
@@ -180,7 +180,6 @@ bool AppConfigStore::init(const PakArchive& pak, const std::filesystem::path& co
     config_cache_.clear();
     load_account_store_nolock();
 
-    // Sync locale from Basic Options if persisted
     JsonVal basic = load_json_file_nolock(config_dir_ / "Basic Options.json");
     if (basic.is_object() && basic.get("界面语言").is_string()) {
         locale_ = basic.get("界面语言").as_string();
@@ -229,15 +228,10 @@ std::string AppConfigStore::tr(std::string_view key) const {
 }
 
 JsonVal AppConfigStore::load_json_file_nolock(const std::filesystem::path& p) const {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(p, ec))
+    std::string raw;
+    if (!read_file_bytes(p, raw))
         return JsonVal(nullptr);
-    std::ifstream ifs(p, std::ios::binary);
-    if (!ifs)
-        return JsonVal(nullptr);
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    return JsonVal::parse_or_null(oss.str());
+    return JsonVal::parse_or_null(raw);
 }
 
 bool AppConfigStore::atomic_write_json_nolock(const std::filesystem::path& p, const JsonVal& data) const {
@@ -245,16 +239,9 @@ bool AppConfigStore::atomic_write_json_nolock(const std::filesystem::path& p, co
     std::filesystem::create_directories(p.parent_path(), ec);
     auto tmp = p;
     tmp += L".tmp";
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs)
-            return false;
-        std::string txt = data.dump(2);
-        ofs.write(txt.data(), static_cast<std::streamsize>(txt.size()));
-        ofs.flush();
-        if (!ofs.good())
-            return false;
-    }
+    const std::string txt = data.dump(2);
+    if (!write_file_bytes(tmp, txt))
+        return false;
     if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
         return false;
@@ -359,7 +346,6 @@ std::vector<std::string> AppConfigStore::visible_config_keys(const JsonVal& curr
                                                              const JsonVal& default_cfg,
                                                              const JsonVal& config_type,
                                                              const JsonVal& /*default_groups*/) {
-    // Collect ordered candidate keys
     std::vector<std::string> all_keys;
     std::unordered_set<std::string> seen;
     auto add_from = [&](const JsonVal& obj) {
@@ -379,7 +365,6 @@ std::vector<std::string> AppConfigStore::visible_config_keys(const JsonVal& curr
     add_from(current_cfg);
     add_from(config_type);
 
-    // Determine which keys are controlled by any sub_configs
     std::unordered_set<std::string> all_controlled;
     if (config_type.is_object()) {
         for (const auto& [parent_k, meta] : config_type.as_object()) {
@@ -394,7 +379,6 @@ std::vector<std::string> AppConfigStore::visible_config_keys(const JsonVal& curr
         }
     }
 
-    // Recursively unlock active sub_configs starting from root (uncontrolled) fields
     std::unordered_set<std::string> unlocked;
     for (const auto& k : all_keys) {
         if (!all_controlled.contains(k))
@@ -452,7 +436,6 @@ ParamPreviewModel AppConfigStore::build_task_param_preview(std::string_view clas
     const JsonVal& cfg_type = ts->config_type;
     const JsonVal& def_grp = ts->default_config_group;
 
-    // 1. Build ordered static groups
     std::vector<std::pair<std::string, std::vector<std::string>>> groups;
     auto find_grp = [&](std::string_view gname) -> std::vector<std::string>* {
         for (auto& kv : groups) {
@@ -467,7 +450,6 @@ ParamPreviewModel AppConfigStore::build_task_param_preview(std::string_view clas
         }
     }
 
-    // Check find_group_selector
     if (cfg_type.is_object() && !groups.empty()) {
         for (const auto& [k, meta] : cfg_type.as_object()) {
             (void)k;
@@ -561,7 +543,6 @@ ParamPreviewModel AppConfigStore::build_task_param_preview(std::string_view clas
     if (fields.empty())
         return result;
 
-    // Rule 1: Static group absorbs its own sub_configs
     for (auto& [gname, gchildren] : groups) {
         auto it = field_idx.find(gname);
         if (it == field_idx.end())
@@ -683,7 +664,6 @@ ParamPreviewModel AppConfigStore::build_task_param_preview(std::string_view clas
         return true;
     };
 
-    // Render top-level static groups
     std::unordered_set<std::string> nested_groups;
     for (const auto& [gn, gc] : groups) {
         for (const auto& ck : gc) {
@@ -706,7 +686,6 @@ ParamPreviewModel AppConfigStore::build_task_param_preview(std::string_view clas
         result.blocks.push_back(std::move(blk));
     }
 
-    // Root condition groups
     std::unordered_set<std::string> skipped_cond;
     for (const auto& cpk : cond_parents) {
         const auto& rules = fields[field_idx[cpk]].rules;
@@ -736,7 +715,6 @@ ParamPreviewModel AppConfigStore::build_task_param_preview(std::string_view clas
         result.blocks.push_back(std::move(blk));
     }
 
-    // Orphan others
     std::vector<std::string> others;
     for (const auto& f : fields) {
         if (!rendered.contains(f.key) && !group_names_set.contains(f.key) &&

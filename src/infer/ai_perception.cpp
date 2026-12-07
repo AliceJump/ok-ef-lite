@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <fstream>
 
 namespace okef {
 
@@ -186,14 +185,33 @@ float box_iou(const RectI& a, const RectI& b) noexcept {
     return uni > 0.f ? inter / uni : 0.f;
 }
 
+void parse_dict_lines(std::string_view sv, std::vector<std::string>& out) {
+    out.clear();
+    out.reserve(16400);
+    out.emplace_back(""); // CTC blank = 0
+    std::size_t pos = 0;
+    while (pos < sv.size()) {
+        const std::size_t nl = sv.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        out.emplace_back(line);
+        if (nl == std::string_view::npos)
+            break;
+        pos = nl + 1;
+    }
+    out.emplace_back(" ");
+}
+
 } // namespace
 
 bool OcrEngine::configure(const std::filesystem::path& models_dir, const PakArchive* pak) {
     std::lock_guard<std::mutex> lock(mutex_);
     models_dir_ = models_dir;
+    pak_ = pak;
     text_fixes_.clear();
-    if (pak) {
-        if (PakView fv = pak->find("ocr/ocr_text_fix.json"); fv.valid()) {
+    if (pak_) {
+        if (PakView fv = pak_->find("ocr/ocr_text_fix.json"); fv.valid()) {
             JsonVal j = JsonVal::parse_or_null(fv.as_string());
             if (j.is_object()) {
                 for (const auto& [wrong_txt, right_val] : j.as_object()) {
@@ -201,6 +219,7 @@ bool OcrEngine::configure(const std::filesystem::path& models_dir, const PakArch
                         text_fixes_.emplace_back(wrong_txt, right_val.as_string());
                 }
             }
+            pak_->evict_cached("ocr/ocr_text_fix.json");
         }
     }
     return true;
@@ -217,22 +236,25 @@ bool OcrEngine::ensure_loaded(std::string* error_out) {
         return false;
     }
 
-    std::ifstream ifs(models_dir_ / "ppocrv6_dict.txt", std::ios::binary);
-    if (!ifs) {
-        if (error_out) *error_out = "Missing ppocrv6_dict.txt";
-        det_.unload();
-        rec_.unload();
-        return false;
+    bool dict_ok = false;
+    if (pak_) {
+        if (PakView dv = pak_->find("ocr/ppocrv6_dict.txt"); dv.valid()) {
+            parse_dict_lines(dv.as_string(), dict_);
+            pak_->evict_cached("ocr/ppocrv6_dict.txt");
+            dict_ok = (dict_.size() > 3);
+        }
     }
-    dict_.clear();
-    dict_.emplace_back(""); // CTC blank = 0
-    std::string row;
-    while (std::getline(ifs, row)) {
-        if (!row.empty() && row.back() == '\r')
-            row.pop_back();
-        dict_.push_back(std::move(row));
+    if (!dict_ok) {
+        std::string raw_dict;
+        if (!read_file_bytes(models_dir_ / "ppocrv6_dict.txt", raw_dict)) {
+            if (error_out) *error_out = "Missing ppocrv6_dict.txt";
+            det_.unload();
+            rec_.unload();
+            return false;
+        }
+        parse_dict_lines(raw_dict, dict_);
     }
-    dict_.emplace_back(" ");
+
     last_used_ = std::chrono::steady_clock::now();
     return dict_.size() > 3;
 }
@@ -241,7 +263,7 @@ void OcrEngine::unload() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     det_.unload();
     rec_.unload();
-    dict_.clear();
+    std::vector<std::string>().swap(dict_);
 }
 
 void OcrEngine::unload_if_idle(std::chrono::seconds max_idle) noexcept {
@@ -249,6 +271,7 @@ void OcrEngine::unload_if_idle(std::chrono::seconds max_idle) noexcept {
     if (det_.is_loaded() && (std::chrono::steady_clock::now() - last_used_) > max_idle) {
         det_.unload();
         rec_.unload();
+        std::vector<std::string>().swap(dict_);
     }
 }
 
@@ -286,7 +309,6 @@ OcrBoxLine OcrEngine::recognize_single_line(const ImageView& line_crop, std::str
             double sx = (x + 0.5) * line_crop.width / actualW - 0.5;
             double sy = (y + 0.5) * line_crop.height / h - 0.5;
             std::uint32_t px = sample_bilinear_bgra(line_crop, sx, sy);
-            // PP-OCR BGR [-1, 1]
             for (int c = 0; c < 3; ++c) {
                 nchw[(static_cast<std::size_t>(c) * h + y) * w + x] =
                     static_cast<float>(((px >> (c * 8)) & 255u) / 127.5 - 1.0);
@@ -294,7 +316,9 @@ OcrBoxLine OcrEngine::recognize_single_line(const ImageView& line_crop, std::str
         }
     }
     OknnOutput out;
-    if (!rec_.run(nchw.data(), 1, 3, h, w, out, nullptr, error_out))
+    const bool ok = rec_.run(nchw.data(), 1, 3, h, w, out, nullptr, error_out);
+    std::vector<float>().swap(nchw);
+    if (!ok)
         return res;
     if (out.dims.size() != 3 || out.dims[0] != 1 || out.dims[2] != static_cast<std::int64_t>(dict_.size()))
         return res;
@@ -353,13 +377,16 @@ std::vector<OcrBoxLine> OcrEngine::recognize(const ImageView& img, RectI roi, do
     }
 
     OknnOutput det_out;
-    if (!det_.run(det_in.data(), 1, 3, dh, dw, det_out, nullptr, error_out))
+    const bool det_ok = det_.run(det_in.data(), 1, 3, dh, dw, det_out, nullptr, error_out);
+    std::vector<float>().swap(det_in);
+    if (!det_ok)
         return lines;
     if (det_out.dims.size() != 4 || det_out.dims[0] != 1 || det_out.dims[1] != 1)
         return lines;
 
     auto boxes = extract_dbnet_boxes(det_out.data.data(), static_cast<int>(det_out.dims[3]),
                                      static_cast<int>(det_out.dims[2]), sw, sh);
+    std::vector<float>().swap(det_out.data);
     const std::size_t classes = dict_.size();
 
     for (const auto& qb : boxes) {
@@ -391,7 +418,9 @@ std::vector<OcrBoxLine> OcrEngine::recognize(const ImageView& img, RectI roi, do
         }
 
         OknnOutput rec_out;
-        if (!rec_.run(rec_in.data(), 1, 3, h, w, rec_out, nullptr, error_out))
+        const bool rec_ok = rec_.run(rec_in.data(), 1, 3, h, w, rec_out, nullptr, error_out);
+        std::vector<float>().swap(rec_in);
+        if (!rec_ok)
             continue;
         if (rec_out.dims.size() != 3 || rec_out.dims[2] != static_cast<std::int64_t>(classes))
             continue;
@@ -461,7 +490,6 @@ std::vector<YoloDetection> YoloDetector::detect(const ImageView& frame, float co
         return result;
     last_used_ = std::chrono::steady_clock::now();
 
-    // Letterbox to 640x640 RGB [0..1], pad value 114/255
     constexpr int kSize = 640;
     const double r = std::min(static_cast<double>(kSize) / frame.width, static_cast<double>(kSize) / frame.height);
     const int new_w = std::max(1, static_cast<int>(std::llround(frame.width * r)));
@@ -490,9 +518,10 @@ std::vector<YoloDetection> YoloDetector::detect(const ImageView& frame, float co
     }
 
     OknnOutput out;
-    if (!model_.run(input.data(), 1, 3, kSize, kSize, out, nullptr, error_out))
+    const bool ok = model_.run(input.data(), 1, 3, kSize, kSize, out, nullptr, error_out);
+    std::vector<float>().swap(input);
+    if (!ok)
         return result;
-    // YOLOv8 output0 shape: [1, 4 + num_classes, 8400] => [1, 5, 8400]
     if (out.dims.size() != 3 || out.dims[0] != 1 || out.dims[1] < 5 || out.dims[2] <= 0)
         return result;
 
