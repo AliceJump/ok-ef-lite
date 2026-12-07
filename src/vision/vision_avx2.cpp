@@ -1,0 +1,756 @@
+#include "vision_avx2.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincodec.h>
+#include <shlwapi.h>
+#include <immintrin.h>
+#include <intrin.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace okef {
+
+RectI NormBox::to_pixels(int fw, int fh, int pad_px) const noexcept {
+    int px = static_cast<int>(std::floor(x * fw)) - pad_px;
+    int py = static_cast<int>(std::floor(y * fh)) - pad_px;
+    int pw = static_cast<int>(std::ceil(w * fw)) + pad_px * 2;
+    int ph = static_cast<int>(std::ceil(h * fh)) + pad_px * 2;
+    int x0 = std::clamp(px, 0, std::max(0, fw - 1));
+    int y0 = std::clamp(py, 0, std::max(0, fh - 1));
+    int x1 = std::clamp(px + pw, x0 + 1, std::max(1, fw));
+    int y1 = std::clamp(py + ph, y0 + 1, std::max(1, fh));
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+ImageView ImageView::subview(RectI r) const noexcept {
+    if (!valid())
+        return {};
+    int x0 = std::clamp(r.x, 0, width);
+    int y0 = std::clamp(r.y, 0, height);
+    int x1 = std::clamp(r.x + r.w, x0, width);
+    int y1 = std::clamp(r.y + r.h, y0, height);
+    if (x1 <= x0 || y1 <= y0)
+        return {};
+    return {pixels + static_cast<std::ptrdiff_t>(y0) * stride + x0, x1 - x0, y1 - y0, stride};
+}
+
+void FrameBuffer::allocate(int w, int h, std::uint32_t fill) {
+    width = std::max(0, w);
+    height = std::max(0, h);
+    pixels.assign(static_cast<std::size_t>(width) * height, fill);
+}
+
+namespace {
+
+struct ComScope {
+    HRESULT hr;
+    ComScope() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+    ~ComScope() {
+        if (SUCCEEDED(hr))
+            CoUninitialize();
+    }
+};
+
+IWICImagingFactory* get_wic_factory() {
+    thread_local IWICImagingFactory* tls_fac = nullptr;
+    if (!tls_fac) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&tls_fac));
+    }
+    return tls_fac;
+}
+
+bool decode_wic_decoder(IWICImagingFactory* fac, IWICBitmapDecoder* dec, FrameBuffer& out) {
+    IWICBitmapFrameDecode* frame = nullptr;
+    if (FAILED(dec->GetFrame(0, &frame)) || !frame)
+        return false;
+    UINT w = 0, h = 0;
+    frame->GetSize(&w, &h);
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+        frame->Release();
+        return false;
+    }
+    IWICFormatConverter* conv = nullptr;
+    if (FAILED(fac->CreateFormatConverter(&conv)) || !conv) {
+        frame->Release();
+        return false;
+    }
+    // GUID_WICPixelFormat32bppBGRA gives straight (unpremultiplied) BGRA32
+    HRESULT hr = conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                  WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        conv->Release();
+        frame->Release();
+        return false;
+    }
+    out.allocate(static_cast<int>(w), static_cast<int>(h), 0);
+    hr = conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(out.pixels.size() * 4),
+                          reinterpret_cast<BYTE*>(out.pixels.data()));
+    conv->Release();
+    frame->Release();
+    return SUCCEEDED(hr);
+}
+
+inline std::uint8_t pixel_luma(std::uint32_t bgra) noexcept {
+    const unsigned b = bgra & 0xFFu;
+    const unsigned g = (bgra >> 8) & 0xFFu;
+    const unsigned r = (bgra >> 16) & 0xFFu;
+    return static_cast<std::uint8_t>((r * 77u + g * 150u + b * 29u) >> 8);
+}
+
+inline float hsum256_ps(__m256 v) noexcept {
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+} // namespace
+
+bool wic_decode_memory(const void* data, std::size_t size, FrameBuffer& out) {
+    if (!data || size == 0)
+        return false;
+    auto* fac = get_wic_factory();
+    if (!fac)
+        return false;
+    IWICStream* stream = nullptr;
+    if (FAILED(fac->CreateStream(&stream)) || !stream)
+        return false;
+    HRESULT hr = stream->InitializeFromMemory(reinterpret_cast<WICInProcPointer>(const_cast<void*>(data)),
+                                              static_cast<DWORD>(size));
+    if (FAILED(hr)) {
+        stream->Release();
+        return false;
+    }
+    IWICBitmapDecoder* dec = nullptr;
+    hr = fac->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &dec);
+    if (FAILED(hr) || !dec) {
+        stream->Release();
+        return false;
+    }
+    bool ok = decode_wic_decoder(fac, dec, out);
+    dec->Release();
+    stream->Release();
+    return ok;
+}
+
+bool wic_decode_file(const std::filesystem::path& path, FrameBuffer& out) {
+    auto* fac = get_wic_factory();
+    if (!fac)
+        return false;
+    IWICBitmapDecoder* dec = nullptr;
+    HRESULT hr = fac->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
+    if (FAILED(hr) || !dec)
+        return false;
+    bool ok = decode_wic_decoder(fac, dec, out);
+    dec->Release();
+    return ok;
+}
+
+bool wic_encode_png_memory(const ImageView& img, std::vector<std::uint8_t>& out) {
+    out.clear();
+    if (!img.valid())
+        return false;
+    auto* fac = get_wic_factory();
+    if (!fac)
+        return false;
+    IStream* mem = SHCreateMemStream(nullptr, 0);
+    if (!mem)
+        return false;
+    IWICBitmapEncoder* enc = nullptr;
+    if (FAILED(fac->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) || !enc) {
+        mem->Release();
+        return false;
+    }
+    bool ok = false;
+    if (SUCCEEDED(enc->Initialize(mem, WICBitmapEncoderNoCache))) {
+        IWICBitmapFrameEncode* frame = nullptr;
+        IPropertyBag2* bag = nullptr;
+        if (SUCCEEDED(enc->CreateNewFrame(&frame, &bag)) && frame) {
+            if (bag)
+                bag->Release();
+            if (SUCCEEDED(frame->Initialize(nullptr)) &&
+                SUCCEEDED(frame->SetSize(static_cast<UINT>(img.width), static_cast<UINT>(img.height)))) {
+                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+                frame->SetPixelFormat(&fmt);
+                if (SUCCEEDED(frame->WritePixels(
+                        static_cast<UINT>(img.height), static_cast<UINT>(img.stride * 4),
+                        static_cast<UINT>(img.stride * img.height * 4),
+                        reinterpret_cast<BYTE*>(const_cast<std::uint32_t*>(img.pixels)))) &&
+                    SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit())) {
+                    STATSTG st{};
+                    if (SUCCEEDED(mem->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0) {
+                        out.resize(static_cast<std::size_t>(st.cbSize.QuadPart));
+                        LARGE_INTEGER zero{};
+                        mem->Seek(zero, STREAM_SEEK_SET, nullptr);
+                        ULONG got = 0;
+                        ok = SUCCEEDED(mem->Read(out.data(), static_cast<ULONG>(out.size()), &got)) &&
+                             got == out.size();
+                    }
+                }
+            }
+            frame->Release();
+        }
+    }
+    enc->Release();
+    mem->Release();
+    return ok;
+}
+
+bool wic_encode_png_file(const ImageView& img, const std::filesystem::path& path) {
+    std::vector<std::uint8_t> bytes;
+    if (!wic_encode_png_memory(img, bytes))
+        return false;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    bool ok = WriteFile(hf, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+              written == bytes.size();
+    CloseHandle(hf);
+    return ok;
+}
+
+FrameBuffer resize_bilinear(const ImageView& src, int dst_w, int dst_h) {
+    FrameBuffer dst;
+    if (!src.valid() || dst_w <= 0 || dst_h <= 0)
+        return dst;
+    dst.allocate(dst_w, dst_h);
+    const double sx = static_cast<double>(src.width) / dst_w;
+    const double sy = static_cast<double>(src.height) / dst_h;
+    for (int y = 0; y < dst_h; ++y) {
+        double fy = (y + 0.5) * sy - 0.5;
+        int iy = std::clamp(static_cast<int>(std::floor(fy)), 0, src.height - 1);
+        int ny = std::min(iy + 1, src.height - 1);
+        double wy = std::clamp(fy - iy, 0.0, 1.0);
+        const std::uint32_t* r0 = src.pixels + static_cast<std::ptrdiff_t>(iy) * src.stride;
+        const std::uint32_t* r1 = src.pixels + static_cast<std::ptrdiff_t>(ny) * src.stride;
+        std::uint32_t* out_row = dst.pixels.data() + static_cast<std::size_t>(y) * dst_w;
+        for (int x = 0; x < dst_w; ++x) {
+            double fx = (x + 0.5) * sx - 0.5;
+            int ix = std::clamp(static_cast<int>(std::floor(fx)), 0, src.width - 1);
+            int nx = std::min(ix + 1, src.width - 1);
+            double wx = std::clamp(fx - ix, 0.0, 1.0);
+            std::uint32_t p00 = r0[ix], p01 = r0[nx], p10 = r1[ix], p11 = r1[nx];
+            std::uint32_t res = 0;
+            for (int s : {0, 8, 16, 24}) {
+                double top = ((p00 >> s) & 255u) * (1.0 - wx) + ((p01 >> s) & 255u) * wx;
+                double bot = ((p10 >> s) & 255u) * (1.0 - wx) + ((p11 >> s) & 255u) * wx;
+                unsigned v = static_cast<unsigned>(std::clamp(std::nearbyint(top * (1.0 - wy) + bot * wy), 0.0, 255.0));
+                res |= (v << s);
+            }
+            out_row[x] = res;
+        }
+    }
+    return dst;
+}
+
+namespace {
+
+struct PreparedNeedle {
+    int w{0}, h{0};
+    int valid_count{0};
+    std::vector<float> zero_mean; // Masked zero-mean luma values (0 where alpha < 128)
+    std::vector<float> mask;      // 1.0f where alpha >= 128, 0.0f otherwise
+    float norm{0.0f};
+};
+
+PreparedNeedle prepare_needle(const ImageView& needle) {
+    PreparedNeedle pn;
+    pn.w = needle.width;
+    pn.h = needle.height;
+    const std::size_t n = static_cast<std::size_t>(pn.w) * pn.h;
+    pn.zero_mean.assign(n, 0.0f);
+    pn.mask.assign(n, 0.0f);
+
+    double sum = 0.0;
+    for (int y = 0; y < pn.h; ++y) {
+        const auto* row = needle.pixels + static_cast<std::ptrdiff_t>(y) * needle.stride;
+        for (int x = 0; x < pn.w; ++x) {
+            std::uint32_t px = row[x];
+            if (((px >> 24) & 0xFFu) >= 96u) {
+                float l = static_cast<float>(pixel_luma(px));
+                pn.zero_mean[static_cast<std::size_t>(y) * pn.w + x] = l;
+                pn.mask[static_cast<std::size_t>(y) * pn.w + x] = 1.0f;
+                sum += l;
+                pn.valid_count++;
+            }
+        }
+    }
+    if (pn.valid_count < 4)
+        return pn;
+    const float mean = static_cast<float>(sum / pn.valid_count);
+    double sq = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (pn.mask[i] > 0.5f) {
+            float d = pn.zero_mean[i] - mean;
+            pn.zero_mean[i] = d;
+            sq += static_cast<double>(d) * d;
+        } else {
+            pn.zero_mean[i] = 0.0f;
+        }
+    }
+    pn.norm = static_cast<float>(std::sqrt(sq));
+    return pn;
+}
+
+double zncc_at_avx2(const float* hay, int hay_stride, int ox, int oy, const PreparedNeedle& pn) noexcept {
+    if (pn.norm <= 1e-5f || pn.valid_count < 4)
+        return 0.0;
+    __m256 v_dot = _mm256_setzero_ps();
+    __m256 v_sum = _mm256_setzero_ps();
+    __m256 v_sq = _mm256_setzero_ps();
+    float s_dot = 0.0f, s_sum = 0.0f, s_sq = 0.0f;
+
+    for (int y = 0; y < pn.h; ++y) {
+        const float* hrow = hay + static_cast<std::ptrdiff_t>(oy + y) * hay_stride + ox;
+        const float* trow = pn.zero_mean.data() + static_cast<std::ptrdiff_t>(y) * pn.w;
+        const float* mrow = pn.mask.data() + static_cast<std::ptrdiff_t>(y) * pn.w;
+        int x = 0;
+        for (; x + 7 < pn.w; x += 8) {
+            __m256 hv = _mm256_loadu_ps(hrow + x);
+            __m256 tv = _mm256_loadu_ps(trow + x);
+            __m256 mv = _mm256_loadu_ps(mrow + x);
+            __m256 h_masked = _mm256_mul_ps(hv, mv);
+            v_dot = _mm256_fmadd_ps(hv, tv, v_dot);
+            v_sum = _mm256_add_ps(h_masked, v_sum);
+            v_sq = _mm256_fmadd_ps(h_masked, h_masked, v_sq);
+        }
+        for (; x < pn.w; ++x) {
+            float hm = hrow[x] * mrow[x];
+            s_dot += hrow[x] * trow[x];
+            s_sum += hm;
+            s_sq += hm * hm;
+        }
+    }
+    const float dot = hsum256_ps(v_dot) + s_dot;
+    const float sum = hsum256_ps(v_sum) + s_sum;
+    const float sq = hsum256_ps(v_sq) + s_sq;
+    const float var_h = sq - (sum * sum) / static_cast<float>(pn.valid_count);
+    if (var_h <= 1e-4f)
+        return 0.0;
+    return static_cast<double>(dot / (std::sqrt(var_h) * pn.norm));
+}
+
+} // namespace
+
+MatchHit match_template_zncc_avx2(const ImageView& haystack, const ImageView& needle, double threshold, RectI roi) {
+    MatchHit hit;
+    if (!haystack.valid() || !needle.valid())
+        return hit;
+    ImageView sub = roi.empty() ? haystack : haystack.subview(roi);
+    const int base_x = roi.empty() ? 0 : std::clamp(roi.x, 0, haystack.width);
+    const int base_y = roi.empty() ? 0 : std::clamp(roi.y, 0, haystack.height);
+    if (!sub.valid() || sub.width < needle.width || sub.height < needle.height)
+        return hit;
+
+    PreparedNeedle pn = prepare_needle(needle);
+    if (pn.norm <= 1e-5f)
+        return hit;
+
+    std::vector<float> hay_luma(static_cast<std::size_t>(sub.width) * sub.height);
+    for (int y = 0; y < sub.height; ++y) {
+        const auto* srow = sub.pixels + static_cast<std::ptrdiff_t>(y) * sub.stride;
+        float* drow = hay_luma.data() + static_cast<std::size_t>(y) * sub.width;
+        for (int x = 0; x < sub.width; ++x)
+            drow[x] = static_cast<float>(pixel_luma(srow[x]));
+    }
+
+    const int max_x = sub.width - needle.width;
+    const int max_y = sub.height - needle.height;
+    const int step = (max_x * max_y > 4096 && needle.width >= 12 && needle.height >= 12) ? 2 : 1;
+
+    int best_x = 0, best_y = 0;
+    double best_score = -1.0;
+
+    for (int y = 0; y <= max_y; y += step) {
+        for (int x = 0; x <= max_x; x += step) {
+            double sc = zncc_at_avx2(hay_luma.data(), sub.width, x, y, pn);
+            if (sc > best_score) {
+                best_score = sc;
+                best_x = x;
+                best_y = y;
+            }
+        }
+    }
+
+    if (step > 1) {
+        int rx0 = std::max(0, best_x - step);
+        int rx1 = std::min(max_x, best_x + step);
+        int ry0 = std::max(0, best_y - step);
+        int ry1 = std::min(max_y, best_y + step);
+        for (int y = ry0; y <= ry1; ++y) {
+            for (int x = rx0; x <= rx1; ++x) {
+                double sc = zncc_at_avx2(hay_luma.data(), sub.width, x, y, pn);
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_x = x;
+                    best_y = y;
+                }
+            }
+        }
+    }
+
+    hit.score = best_score;
+    hit.box = {base_x + best_x, base_y + best_y, needle.width, needle.height};
+    hit.found = (best_score >= threshold);
+    return hit;
+}
+
+namespace {
+
+FrameBuffer rotate_rgba_bilinear(const ImageView& src, double angle_deg) {
+    FrameBuffer dst;
+    dst.allocate(src.width, src.height, 0);
+    const double rad = -angle_deg * 3.14159265358979323846 / 180.0;
+    const double cs = std::cos(rad), sn = std::sin(rad);
+    const double cx = (src.width - 1) * 0.5, cy = (src.height - 1) * 0.5;
+    for (int y = 0; y < src.height; ++y) {
+        for (int x = 0; x < src.width; ++x) {
+            double dx = x - cx, dy = y - cy;
+            double sx = cs * dx - sn * dy + cx;
+            double sy = sn * dx + cs * dy + cy;
+            if (sx < 0.0 || sy < 0.0 || sx > src.width - 1 || sy > src.height - 1)
+                continue;
+            int ix = static_cast<int>(std::floor(sx)), iy = static_cast<int>(std::floor(sy));
+            int nx = std::min(ix + 1, src.width - 1), ny = std::min(iy + 1, src.height - 1);
+            double wx = sx - ix, wy = sy - iy;
+            std::uint32_t p00 = src.pixels[iy * src.stride + ix], p01 = src.pixels[iy * src.stride + nx];
+            std::uint32_t p10 = src.pixels[ny * src.stride + ix], p11 = src.pixels[ny * src.stride + nx];
+            std::uint32_t out = 0;
+            for (int s : {0, 8, 16, 24}) {
+                double top = ((p00 >> s) & 255u) * (1.0 - wx) + ((p01 >> s) & 255u) * wx;
+                double bot = ((p10 >> s) & 255u) * (1.0 - wx) + ((p11 >> s) & 255u) * wx;
+                unsigned v = static_cast<unsigned>(std::clamp(std::nearbyint(top * (1.0 - wy) + bot * wy), 0.0, 255.0));
+                out |= (v << s);
+            }
+            dst.pixels[static_cast<std::size_t>(y) * dst.width + x] = out;
+        }
+    }
+    return dst;
+}
+
+} // namespace
+
+ArrowHeadingResult detect_arrow_heading(const ImageView& minimap_center, const ImageView& arrow_tpl, double min_score) {
+    ArrowHeadingResult res;
+    if (!minimap_center.valid() || !arrow_tpl.valid())
+        return res;
+    if (minimap_center.width < arrow_tpl.width || minimap_center.height < arrow_tpl.height)
+        return res;
+
+    // Stage 1: Coarse 15-degree search (24 angles)
+    double best_angle = 0.0;
+    double best_score = -1.0;
+    for (int deg = 0; deg < 360; deg += 15) {
+        FrameBuffer rot = rotate_rgba_bilinear(arrow_tpl, static_cast<double>(deg));
+        MatchHit hit = match_template_zncc_avx2(minimap_center, rot.view(), 0.0);
+        if (hit.score > best_score) {
+            best_score = hit.score;
+            best_angle = static_cast<double>(deg);
+        }
+    }
+
+    // Stage 2: Fine 1-degree refinement in [best_angle - 14 .. best_angle + 14]
+    const int center_deg = static_cast<int>(std::llround(best_angle));
+    for (int delta = -14; delta <= 14; ++delta) {
+        if (delta == 0)
+            continue;
+        int deg = (center_deg + delta + 360) % 360;
+        FrameBuffer rot = rotate_rgba_bilinear(arrow_tpl, static_cast<double>(deg));
+        MatchHit hit = match_template_zncc_avx2(minimap_center, rot.view(), 0.0);
+        if (hit.score > best_score) {
+            best_score = hit.score;
+            best_angle = static_cast<double>(deg);
+        }
+    }
+
+    res.angle_deg = best_angle;
+    res.score = best_score;
+    res.valid = (best_score >= min_score);
+    return res;
+}
+
+CombatHudSnapshot analyze_combat_hud(const ImageView& frame) {
+    CombatHudSnapshot snap;
+    if (!frame.valid() || frame.width < 320 || frame.height < 180)
+        return snap;
+
+    // 1. Skill gauge bar (bottom-center/right Endfield yellow-gold 3-segment skill bar)
+    RectI skill_roi = NormBox{0.435, 0.892, 0.130, 0.020}.to_pixels(frame.width, frame.height);
+    ImageView sv = frame.subview(skill_roi);
+    if (sv.valid()) {
+        int filled_cols = 0;
+        for (int x = 0; x < sv.width; ++x) {
+            int bright_yellow = 0;
+            for (int y = 0; y < sv.height; ++y) {
+                std::uint32_t px = sv.pixels[static_cast<std::ptrdiff_t>(y) * sv.stride + x];
+                unsigned b = px & 0xFFu, g = (px >> 8) & 0xFFu, r = (px >> 16) & 0xFFu;
+                if (r >= 200u && g >= 180u && b <= 115u)
+                    bright_yellow++;
+            }
+            if (bright_yellow * 3 >= sv.height)
+                filled_cols++;
+        }
+        snap.skill_points = std::clamp(3.0 * static_cast<double>(filled_cols) / std::max(1, sv.width), 0.0, 3.0);
+    }
+
+    // 2. Link skill (E) icon glow at right-center HUD
+    RectI link_roi = NormBox{0.775, 0.720, 0.055, 0.095}.to_pixels(frame.width, frame.height);
+    ImageView lv = frame.subview(link_roi);
+    if (lv.valid()) {
+        int glow = 0, total = lv.width * lv.height;
+        for (int y = 0; y < lv.height; ++y) {
+            const auto* row = lv.pixels + static_cast<std::ptrdiff_t>(y) * lv.stride;
+            for (int x = 0; x < lv.width; ++x) {
+                unsigned b = row[x] & 0xFFu, g = (row[x] >> 8) & 0xFFu, r = (row[x] >> 16) & 0xFFu;
+                if ((r > 220u && g > 205u) || (g > 220u && b > 180u))
+                    glow++;
+            }
+        }
+        snap.link_ready = (total > 0 && glow * 10 >= total);
+        snap.pulse_active = (total > 0 && glow * 6 >= total);
+    }
+
+    // 3. Squad ultimate slots 1..4 (right-side squad HUD)
+    for (int i = 0; i < 4; ++i) {
+        double ny = 0.25 + i * 0.11;
+        RectI uroi = NormBox{0.915, ny, 0.065, 0.085}.to_pixels(frame.width, frame.height);
+        ImageView uv = frame.subview(uroi);
+        if (!uv.valid())
+            continue;
+        int ready_px = 0, total = uv.width * uv.height;
+        for (int y = 0; y < uv.height; ++y) {
+            const auto* row = uv.pixels + static_cast<std::ptrdiff_t>(y) * uv.stride;
+            for (int x = 0; x < uv.width; ++x) {
+                unsigned b = row[x] & 0xFFu, g = (row[x] >> 8) & 0xFFu, r = (row[x] >> 16) & 0xFFu;
+                if (r > 230u && g > 210u && b < 90u)
+                    ready_px++;
+            }
+        }
+        snap.ult_ready[i] = (total > 0 && ready_px * 12 >= total);
+    }
+
+    // 4. Boss / target blood & stagger bar (top-center HUD)
+    RectI hp_roi = NormBox{0.340, 0.055, 0.320, 0.022}.to_pixels(frame.width, frame.height);
+    ImageView hv = frame.subview(hp_roi);
+    if (hv.valid()) {
+        int hp_cols = 0, stag_cols = 0;
+        for (int x = 0; x < hv.width; ++x) {
+            bool has_red = false, has_white_gray = false;
+            for (int y = 0; y < hv.height; ++y) {
+                std::uint32_t px = hv.pixels[static_cast<std::ptrdiff_t>(y) * hv.stride + x];
+                unsigned b = px & 0xFFu, g = (px >> 8) & 0xFFu, r = (px >> 16) & 0xFFu;
+                if (r > 180u && g < 95u && b < 95u)
+                    has_red = true;
+                if (r > 205u && g > 205u && b > 190u)
+                    has_white_gray = true;
+            }
+            if (has_red) hp_cols++;
+            if (has_white_gray) stag_cols++;
+        }
+        snap.enemy_hp_ratio = static_cast<double>(hp_cols) / std::max(1, hv.width);
+        snap.enemy_stagger_ratio = static_cast<double>(stag_cols) / std::max(1, hv.width);
+    }
+
+    return snap;
+}
+
+void apply_uid_privacy_mask(FrameBuffer& frame) {
+    if (frame.empty())
+        return;
+    RectI uid_rect = NormBox{0.0, 0.945, 0.165, 0.055}.to_pixels(frame.width, frame.height);
+    for (int y = uid_rect.y; y < uid_rect.bottom(); ++y) {
+        auto* row = frame.pixels.data() + static_cast<std::size_t>(y) * frame.width;
+        for (int x = uid_rect.x; x < uid_rect.right(); ++x) {
+            row[x] = 0xFF161616u;
+        }
+    }
+}
+
+std::uint64_t compute_dhash64(const ImageView& img) noexcept {
+    if (!img.valid())
+        return 0;
+    std::uint8_t grid[8][9]{};
+    for (int gy = 0; gy < 8; ++gy) {
+        int sy = std::clamp((gy * img.height + img.height / 2) / 8, 0, img.height - 1);
+        const auto* row = img.pixels + static_cast<std::ptrdiff_t>(sy) * img.stride;
+        for (int gx = 0; gx < 9; ++gx) {
+            int sx = std::clamp((gx * img.width + img.width / 2) / 9, 0, img.width - 1);
+            grid[gy][gx] = pixel_luma(row[sx]);
+        }
+    }
+    std::uint64_t h = 0;
+    int bit = 0;
+    for (int gy = 0; gy < 8; ++gy) {
+        for (int gx = 0; gx < 8; ++gx) {
+            if (grid[gy][gx] > grid[gy][gx + 1])
+                h |= (1ULL << bit);
+            ++bit;
+        }
+    }
+    return h;
+}
+
+int hamming_distance64(std::uint64_t a, std::uint64_t b) noexcept {
+    return static_cast<int>(__popcnt64(a ^ b));
+}
+
+double compute_frame_luma_diff(const ImageView& a, const ImageView& b) noexcept {
+    if (!a.valid() || !b.valid() || a.width != b.width || a.height != b.height)
+        return 255.0;
+    std::uint64_t diff_sum = 0;
+    std::size_t samples = 0;
+    const int step_y = std::max(1, a.height / 120);
+    const int step_x = std::max(1, a.width / 160);
+    for (int y = 0; y < a.height; y += step_y) {
+        const auto* ra = a.pixels + static_cast<std::ptrdiff_t>(y) * a.stride;
+        const auto* rb = b.pixels + static_cast<std::ptrdiff_t>(y) * b.stride;
+        for (int x = 0; x < a.width; x += step_x) {
+            int la = pixel_luma(ra[x]);
+            int lb = pixel_luma(rb[x]);
+            diff_sum += static_cast<std::uint64_t>(std::abs(la - lb));
+            ++samples;
+        }
+    }
+    return samples ? static_cast<double>(diff_sum) / samples : 0.0;
+}
+
+bool TemplateBank::init(const PakArchive& pak) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pak_ = &pak;
+    metas_.clear();
+    decoded_.clear();
+    scaled_cache_.clear();
+
+    if (PakView av = pak.find("vision/arrow.png"); av.valid()) {
+        wic_decode_memory(av.data, av.size, arrow_);
+    }
+
+    PakView mv = pak.find("templates_meta.json");
+    if (!mv.valid())
+        return false;
+    JsonVal root;
+    if (!JsonVal::parse(mv.as_string(), root, nullptr) || !root.is_object())
+        return false;
+
+    for (const auto& [k, obj] : root.as_object()) {
+        TemplateMeta m;
+        m.key = k;
+        m.category = obj.get("category").as_string();
+        m.x = static_cast<int>(obj.get("x").as_int());
+        m.y = static_cast<int>(obj.get("y").as_int());
+        m.w = static_cast<int>(obj.get("w").as_int());
+        m.h = static_cast<int>(obj.get("h").as_int());
+        m.ref_w = static_cast<int>(obj.get("ref_w").as_int(1920));
+        m.ref_h = static_cast<int>(obj.get("ref_h").as_int(1080));
+        const auto& nb = obj.get("norm_box").as_array();
+        if (nb.size() >= 4) {
+            m.norm_box = {nb[0].as_number(), nb[1].as_number(), nb[2].as_number(), nb[3].as_number()};
+        }
+        metas_[k] = std::move(m);
+    }
+    return true;
+}
+
+std::vector<std::string> TemplateBank::names() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    out.reserve(metas_.size());
+    for (const auto& [k, _] : metas_)
+        out.push_back(k);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+const TemplateMeta* TemplateBank::meta(std::string_view name) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = metas_.find(std::string(name));
+    return it != metas_.end() ? &it->second : nullptr;
+}
+
+const FrameBuffer* TemplateBank::get_image(std::string_view name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string key(name);
+    auto it = decoded_.find(key);
+    if (it != decoded_.end())
+        return &it->second;
+    if (!pak_)
+        return nullptr;
+    PakView pv = pak_->find("templates/" + key + ".png");
+    if (!pv.valid())
+        return nullptr;
+    FrameBuffer fb;
+    if (!wic_decode_memory(pv.data, pv.size, fb))
+        return nullptr;
+    return &decoded_.emplace(std::move(key), std::move(fb)).first->second;
+}
+
+MatchHit TemplateBank::find_one(const ImageView& frame, std::string_view template_name, double threshold,
+                                bool use_default_roi, int roi_pad) {
+    MatchHit best;
+    if (!frame.valid())
+        return best;
+
+    std::vector<std::string> candidates;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::string base(template_name);
+        if (metas_.contains(base))
+            candidates.push_back(base);
+        for (int v = 2; v <= 8; ++v) {
+            std::string vk = base + "__v" + std::to_string(v);
+            if (metas_.contains(vk))
+                candidates.push_back(std::move(vk));
+            else
+                break;
+        }
+    }
+
+    for (const auto& key : candidates) {
+        const TemplateMeta* m = meta(key);
+        const FrameBuffer* raw_tpl = get_image(key);
+        if (!m || !raw_tpl || raw_tpl->empty())
+            continue;
+
+        ImageView needle_view = raw_tpl->view();
+        FrameBuffer temp_scaled;
+        if (frame.width != m->ref_w && m->ref_w > 0) {
+            const double scale = static_cast<double>(frame.width) / m->ref_w;
+            int sw = std::max(4, static_cast<int>(std::llround(raw_tpl->width * scale)));
+            int sh = std::max(4, static_cast<int>(std::llround(raw_tpl->height * scale)));
+            std::string skey = key + "@" + std::to_string(sw) + "x" + std::to_string(sh);
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto sit = scaled_cache_.find(skey);
+            if (sit == scaled_cache_.end()) {
+                sit = scaled_cache_.emplace(std::move(skey), resize_bilinear(raw_tpl->view(), sw, sh)).first;
+            }
+            needle_view = sit->second.view();
+        }
+
+        RectI roi{};
+        if (use_default_roi) {
+            int scaled_pad = std::max(16, static_cast<int>(std::llround(roi_pad * (static_cast<double>(frame.width) / 1920.0))));
+            roi = m->norm_box.to_pixels(frame.width, frame.height, scaled_pad);
+        }
+
+        MatchHit hit = match_template_zncc_avx2(frame, needle_view, threshold, roi);
+        hit.name = m->category;
+        if (hit.score > best.score)
+            best = std::move(hit);
+        if (best.found)
+            break;
+    }
+    return best;
+}
+
+} // namespace okef

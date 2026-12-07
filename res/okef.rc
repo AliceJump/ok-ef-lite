@@ -1,0 +1,32 @@
+#include <windows.h>
+
+101 ICON "okef.ico"
+1 RT_MANIFEST "okef.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 2,4,12,0
+ PRODUCTVERSION 2,4,12,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "AliceJump"
+            VALUE "FileDescription", "OK-EF Lite Native C++20 Tactical Automation"
+            VALUE "FileVersion", "2.4.12.0"
+            VALUE "InternalName", "ok-ef-lite.exe"
+            VALUE "OriginalFilename", "ok-ef-lite.exe"
+            VALUE "ProductName", "OK-EF Lite"
+            VALUE "ProductVersion", "2.4.12.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

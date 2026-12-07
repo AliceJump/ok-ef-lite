@@ -1,0 +1,107 @@
+param(
+    [switch]$PackAssets,
+    [switch]$Test
+)
+
+$ErrorActionPreference = "Stop"
+$Root = $PSScriptRoot
+$BuildDir = Join-Path $Root "build"
+$DistDir  = Join-Path $Root "dist"
+
+New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
+New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
+
+$Py = "D:\items\project\github_project\ok-end-field-okscript3-skin\.venv\Scripts\python.exe"
+if ($PackAssets -or -not (Test-Path (Join-Path $DistDir "okef.pak"))) {
+    Write-Host "[1/4] Compiling hybrid Q4/Q8 lossless .oknn models & packing lossless okef.pak..." -ForegroundColor Cyan
+    & $Py (Join-Path $Root "tools\compile_oknn.py")
+    if ($LASTEXITCODE -ne 0) { throw "compile_oknn.py failed" }
+    & $Py (Join-Path $Root "tools\pack_okef.py")
+    if ($LASTEXITCODE -ne 0) { throw "pack_okef.py failed" }
+}
+
+$VcVars    = "D:\env_all\BuildTools\vcvars-winsdk-x64.cmd"
+$CvtresExe = "D:\env_all\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cvtres.exe"
+$ResFile   = Join-Path $BuildDir "okef.res"
+$ResObj    = Join-Path $BuildDir "okef_res.obj"
+
+Write-Host "[2/4] Generating Win32 PerMonitorV2 + UTF-8 manifest & icon COFF object..." -ForegroundColor Cyan
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "tools\gen_res.ps1") `
+    -OutResPath $ResFile -OutObjPath $ResObj -CvtresExe $CvtresExe
+if ($LASTEXITCODE -ne 0) { throw "gen_res.ps1 failed" }
+
+$HotSources = @(
+    "src\core\pak_archive.cpp",
+    "src\vision\vision_avx2.cpp",
+    "src\infer\oknn_engine.cpp",
+    "src\infer\ai_perception.cpp"
+)
+
+$SizeSources = @(
+    "src\core\json_val.cpp",
+    "src\core\rotation_ast.cpp",
+    "src\core\config_store.cpp",
+    "src\platform\win32_device.cpp",
+    "src\runtime\task_engine.cpp",
+    "src\ui\d2d_context.cpp",
+    "src\ui\aux_windows.cpp",
+    "src\ui\main_window.cpp"
+)
+
+$CoreSources = $HotSources + $SizeSources
+
+$SysLibs   = "user32.lib gdi32.lib shell32.lib ole32.lib comdlg32.lib shlwapi.lib windowscodecs.lib d2d1.lib dwrite.lib dwmapi.lib winhttp.lib bcrypt.lib ws2_32.lib advapi32.lib"
+$BaseFlags = "/nologo /utf-8 /std:c++20 /EHsc /W4 /wd4100 /wd4324 /GF /Gy /Gw /GL /MT /arch:AVX2 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN"
+$HotFlags  = "$BaseFlags /O2 /Oi"
+$SizeFlags = "$BaseFlags /O1"
+
+$HotArgs  = ($HotSources  | ForEach-Object { "`"$Root\$_`"" }) -join " "
+$SizeArgs = ($SizeSources | ForEach-Object { "`"$Root\$_`"" }) -join " "
+$MainCpp  = "`"$Root\src\main.cpp`""
+$OutExe   = "`"$DistDir\ok-ef-lite.exe`""
+
+$AllObjs = (@("main") + ($CoreSources | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) }) | ForEach-Object {
+    "`"$BuildDir\$_.obj`""
+}) -join " "
+
+Write-Host "[3/4] Compiling ok-ef-lite.exe (C++20 / Hybrid /O2+/O1 / AVX2 / LTCG / Static CRT / Zero-DLL)..." -ForegroundColor Cyan
+$CmdLine = "call `"$VcVars`" && cl.exe /c $HotFlags $HotArgs /Fo`"$BuildDir\\`" && cl.exe /c $SizeFlags $MainCpp $SizeArgs /Fo`"$BuildDir\\`" && link.exe /NOLOGO /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /SUBSYSTEM:WINDOWS /OUT:$OutExe $AllObjs `"$ResObj`" $SysLibs"
+& cmd.exe /d /c $CmdLine
+if ($LASTEXITCODE -ne 0) {
+    throw "MSVC compilation of ok-ef-lite.exe failed (exit $LASTEXITCODE)"
+}
+
+$ExeItem = Get-Item (Join-Path $DistDir "ok-ef-lite.exe")
+Write-Host ("  -> Built ok-ef-lite.exe: {0:N0} bytes ({1:N2} KB)" -f $ExeItem.Length, ($ExeItem.Length / 1KB)) -ForegroundColor Green
+
+if ($Test) {
+    Write-Host "[4/4] Building & running okef_lite_tests.exe + headless UI previews..." -ForegroundColor Cyan
+    $TestCpp = "`"$Root\tests\test_suite.cpp`""
+    $TestExe = "`"$BuildDir\okef_lite_tests.exe`""
+    $CoreObjs = ($CoreSources | ForEach-Object {
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($_)
+        "`"$BuildDir\$stem.obj`""
+    }) -join " "
+
+    $TestCmd = "call `"$VcVars`" && cl.exe $HotFlags $TestCpp $CoreObjs /Fo`"$BuildDir\test_suite.obj`" /Fe$TestExe /link /NOLOGO /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /SUBSYSTEM:CONSOLE $SysLibs"
+    & cmd.exe /d /c $TestCmd
+    if ($LASTEXITCODE -ne 0) {
+        throw "MSVC compilation of okef_lite_tests.exe failed"
+    }
+
+    & (Join-Path $BuildDir "okef_lite_tests.exe")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unit tests failed"
+    }
+
+    & (Join-Path $DistDir "ok-ef-lite.exe") --self-test
+    if ($LASTEXITCODE -ne 0) {
+        throw "ok-ef-lite.exe --self-test failed"
+    }
+
+    $PreviewDir = Join-Path $BuildDir "previews"
+    & (Join-Path $DistDir "ok-ef-lite.exe") --render-preview $PreviewDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "ok-ef-lite.exe --render-preview failed"
+    }
+}

@@ -1,0 +1,883 @@
+"""Extract 100% of ok-end-field schemas, pre-cropped lossless COCO templates, Saira font, i18n, and nav grids into lossless-compressed okef.pak."""
+
+from __future__ import annotations
+
+import argparse
+import binascii
+import importlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+PAK_MAGIC = b"OEFK"
+PAK_VERSION = 1
+PAK_FLAG_ZLIB = 1
+
+TASK_GROUP_MAPPING = {
+    "BattleTask": "副本",
+    "YingTuoTask": "副本",
+    "WarEchoTask": "副本",
+    "DemoDrawTask": "副本",
+    "BaiQuArenaTask": "副本",
+    "AutoCombatTask": "副本",
+    "TestStartGame": "收尾",
+    "DailyTask": "收尾",
+    "BoatHarvestTask": "帝江号",
+    "BoatOrganizeTask": "帝江号",
+    "LiaisonGiftTask": "帝江号",
+    "MailTask": "其他",
+    "MatrixCleanTask": "其他",
+    "DeliverySendTask": "其他",
+    "RegionalBuildTask": "其他",
+    "EnvironmentMonitoringPhotoTask": "其他",
+    "CraftWeaponTask": "其他",
+    "WarehouseTransferTask": "收尾",
+    "MatrixCleanOnceTask": "收尾",
+    "CreditCollectTask": "其他",
+    "CreditShopTask": "其他",
+    "DeliveryTask": "收尾",
+    "TakeDeliveryTask": "收尾",
+    "DailyBattleTask": "战斗",
+    "DemoBattleTask": "战斗",
+    "DailyYingTuoTask": "战斗",
+    "DailyWarEchoTask": "战斗",
+    "ActivityRewardTask": "奖励",
+    "DailyRewardTask": "奖励",
+    "FarmRelatedTask": "其他",
+    "HomePointTask": "其他",
+    "DailyDeliveryTask": "其他",
+}
+
+DAILY_TAB_CODE = {
+    "帝江号": "DIJIANG",
+    "战斗": "COMBAT",
+    "奖励": "REWARDS",
+    "其他": "OTHERS",
+}
+
+DAILY_FIXED_CLASS_ORDER = [
+    "LiaisonGiftTask",
+    "BoatOrganizeTask",
+    "BoatHarvestTask",
+    "MailTask",
+    "MatrixCleanTask",
+    "DeliverySendTask",
+    "RegionalBuildTask",
+    "EnvironmentMonitoringPhotoTask",
+    "CraftWeaponTask",
+    "CreditCollectTask",
+    "CreditShopTask",
+    "DailyBattleTask",
+    "DemoBattleTask",
+    "DailyYingTuoTask",
+    "DailyWarEchoTask",
+    "ActivityRewardTask",
+    "DailyRewardTask",
+    "FarmRelatedTask",
+    "DailyDeliveryTask",
+    "HomePointTask",
+]
+
+
+def fnv1a64(s: str) -> int:
+    h = 0xCBF29CE484222325
+    for b in s.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def sanitize_json(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, (list, tuple, set)):
+        return [sanitize_json(x) for x in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k == "callback":
+                out["has_callback"] = True
+                continue
+            if k == "icon":
+                out["icon"] = getattr(v, "name", str(v))
+                continue
+            if callable(v):
+                continue
+            sk = "true" if k is True else ("false" if k is False else str(k))
+            out[sk] = sanitize_json(v)
+        return out
+    if hasattr(obj, "name"):
+        return str(obj.name)
+    return str(obj)
+
+
+class _DummySignal:
+    def connect(self, *a, **kw):
+        pass
+
+    def emit(self, *a, **kw):
+        pass
+
+
+class _ExecutorStub:
+    def __init__(self, feature_set=None):
+        self.scene = None
+        self.text_fix = {}
+        self.pause_start = None
+        self.onetime_tasks = []
+        self.trigger_tasks = []
+        self.device_manager = type(
+            "DM",
+            (),
+            {
+                "width": 1920,
+                "height": 1080,
+                "hwnd": None,
+                "device": None,
+                "capture_method": None,
+                "interaction": None,
+            },
+        )()
+        self.feature_set = feature_set
+        self.ocr = None
+        self.config = {}
+        self.global_config = type("GC", (), {"get_config": lambda self, *a, **kw: {}})()
+        self.paused = True
+        self.debug = False
+        self.interaction = None
+        self.method = None
+
+    def reset_scene(self):
+        pass
+
+
+class _AppStub:
+    def __init__(self):
+        self.global_config = type("GC", (), {"get_config": lambda self, *a, **kw: {}})()
+        self.about_to_quit = _DummySignal()
+        self.locale = "zh_CN"
+        self.tr = lambda s: s
+
+
+def classify_task(cls_name: str, raw_group_name: str, is_trigger: bool, file_path: str) -> tuple[str, str, str, str]:
+    if is_trigger:
+        return ("03_OPERATIONS", "WORLD", "", "大世界")
+    mapped_group = TASK_GROUP_MAPPING.get(cls_name, raw_group_name or "")
+    if cls_name == "DailyTask":
+        return ("02_DAILY", "DAILY_COMPOSITE", "", "收尾")
+    if mapped_group in DAILY_TAB_CODE:
+        sec = DAILY_TAB_CODE[mapped_group]
+        return ("02_DAILY", sec, sec, mapped_group)
+    if mapped_group == "副本":
+        return ("03_OPERATIONS", "DUNGEON", "", "副本")
+    if mapped_group == "收尾":
+        return ("03_OPERATIONS", "OTHERS", "", "收尾")
+    return ("05_DEVELOPER", "DEBUG", "", mapped_group or "调试")
+
+
+def introspect_repo(skin_root: Path, upstream_root: Path) -> dict[str, Any]:
+    tmp_dir = tempfile.mkdtemp(prefix="okef_pack_")
+    junction_assets = Path(tmp_dir) / "assets"
+    old_cwd = os.getcwd()
+    old_argv0 = sys.argv[0]
+    try:
+        subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(junction_assets), str(skin_root / "assets")],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        os.chdir(tmp_dir)
+        sys.argv[0] = str(Path(tmp_dir) / "pack_runner.py")
+        if str(skin_root) not in sys.path:
+            sys.path.insert(0, str(skin_root))
+
+        cfg_mod = importlib.import_module("src.config")
+        raw_cfg = cfg_mod.config
+
+        try:
+            from src.gui.components.EndfieldSectionMatrix import daily_group_map
+
+            daily_roster_map = sanitize_json(daily_group_map())
+        except Exception:
+            daily_roster_map = {}
+
+        exec_stub = _ExecutorStub()
+        app_stub = _AppStub()
+
+        def build_task_dict(mod_name: str, cls_name: str, cls: Any, is_trigger: bool, file_path: str, note_prefix: str = "") -> dict[str, Any]:
+            inst = None
+            err_msg = note_prefix
+            try:
+                inst = cls(exec_stub, app_stub)
+            except Exception as e1:
+                try:
+                    inst = cls(exec_stub)
+                except Exception as e2:
+                    err_msg = f"{e1} | {e2}"
+
+            src_obj = inst if inst is not None else cls
+            name = str(getattr(src_obj, "name", cls_name) or cls_name)
+            desc = str(getattr(src_obj, "description", "") or "")
+            def_cfg = sanitize_json(dict(getattr(src_obj, "default_config", {}) or {}))
+            cfg_desc = sanitize_json(dict(getattr(src_obj, "config_description", {}) or {}))
+            cfg_type = sanitize_json(dict(getattr(src_obj, "config_type", {}) or {}))
+            def_grp = sanitize_json(dict(getattr(src_obj, "default_config_group", {}) or {}))
+            raw_grp = str(getattr(src_obj, "group_name", "") or "")
+            grp_icon = getattr(src_obj, "group_icon", "")
+            grp_icon_str = getattr(grp_icon, "name", str(grp_icon or ""))
+            support_multi = bool(getattr(src_obj, "support_multi_account", False))
+            acc_blacklist = sorted(str(x) for x in (getattr(src_obj, "account_config_blacklist", ()) or ()))
+            acc_whitelist = sorted(str(x) for x in (getattr(src_obj, "account_config_whitelist", ()) or ()))
+            acc_defaults = sanitize_json(dict(getattr(src_obj, "account_config_defaults", {}) or {}))
+
+            ws_id, tab_id, daily_sec, eff_grp = classify_task(cls_name, raw_grp, is_trigger, file_path)
+            daily_info = daily_roster_map.get(name) if isinstance(daily_roster_map, dict) else None
+
+            return {
+                "module": mod_name,
+                "class_name": cls_name,
+                "is_trigger": is_trigger,
+                "name": name,
+                "description": desc,
+                "group_name": eff_grp,
+                "raw_group_name": raw_grp,
+                "group_icon": grp_icon_str,
+                "workspace_id": ws_id,
+                "tab_id": tab_id,
+                "daily_section": daily_sec,
+                "daily_roster": daily_info,
+                "support_multi_account": support_multi,
+                "account_config_blacklist": acc_blacklist,
+                "account_config_whitelist": acc_whitelist,
+                "account_config_defaults": acc_defaults,
+                "default_config": def_cfg,
+                "config_description": cfg_desc,
+                "config_type": cfg_type,
+                "default_config_group": def_grp,
+                "introspect_note": err_msg,
+            }
+
+        tasks: list[dict[str, Any]] = []
+        seen_classes: set[tuple[str, bool]] = set()
+        for entry in raw_cfg.get("onetime_tasks", []):
+            mod_name, cls_name = entry[0], entry[1]
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, cls_name)
+            item = build_task_dict(mod_name, cls_name, cls, False, getattr(mod, "__file__", "") or "")
+            tasks.append(item)
+            seen_classes.add((cls_name, False))
+
+        for entry in raw_cfg.get("trigger_tasks", []):
+            mod_name, cls_name = entry[0], entry[1]
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, cls_name)
+            item = build_task_dict(mod_name, cls_name, cls, True, getattr(mod, "__file__", "") or "")
+            tasks.append(item)
+            seen_classes.add((cls_name, True))
+
+        existing_names = {c for c, _ in seen_classes}
+        if upstream_root.is_dir():
+            up_cfg_path = upstream_root / "src" / "config.py"
+            if up_cfg_path.is_file():
+                import ast
+
+                tree = ast.parse(up_cfg_path.read_text(encoding="utf-8"))
+                up_entries: list[tuple[str, str]] = []
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) == 2:
+                        a, b = node.elts
+                        if isinstance(a, ast.Constant) and isinstance(b, ast.Constant):
+                            if isinstance(a.value, str) and isinstance(b.value, str) and a.value.startswith("src.tasks"):
+                                up_entries.append((a.value, b.value))
+                for mod_rel, cls_name in up_entries:
+                    if cls_name in existing_names:
+                        continue
+                    py_file = upstream_root.joinpath(*mod_rel.split(".")).with_suffix(".py")
+                    if not py_file.is_file():
+                        continue
+                    spec = importlib.util.spec_from_file_location(f"upstream_{cls_name}", py_file)
+                    if spec and spec.loader:
+                        try:
+                            sys.path.insert(0, str(upstream_root))
+                            umod = importlib.util.module_from_spec(spec)
+                            spec.loader.exec_module(umod)
+                            ucls = getattr(umod, cls_name)
+                            item = build_task_dict(mod_rel, cls_name, ucls, False, str(py_file), "union_upstream")
+                            tasks.append(item)
+                            existing_names.add(cls_name)
+                        except Exception as ex:
+                            ws_id, tab_id, daily_sec, eff_grp = classify_task(cls_name, "", False, str(py_file))
+                            tasks.append({
+                                "module": mod_rel,
+                                "class_name": cls_name,
+                                "is_trigger": False,
+                                "name": cls_name,
+                                "description": str(ex),
+                                "group_name": eff_grp,
+                                "raw_group_name": "",
+                                "group_icon": "",
+                                "workspace_id": ws_id,
+                                "tab_id": tab_id,
+                                "daily_section": daily_sec,
+                                "daily_roster": None,
+                                "support_multi_account": True,
+                                "account_config_blacklist": [],
+                                "account_config_whitelist": [],
+                                "account_config_defaults": {},
+                                "default_config": {"启用": True},
+                                "config_description": {},
+                                "config_type": {},
+                                "default_config_group": {},
+                                "introspect_note": str(ex),
+                            })
+                            existing_names.add(cls_name)
+                        finally:
+                            if str(upstream_root) in sys.path:
+                                sys.path.remove(str(upstream_root))
+
+        if "BaiQuArenaTask" not in existing_names:
+            tasks.append({
+                "module": "src.tasks.onetime.BaiQuArenaTask",
+                "class_name": "BaiQuArenaTask",
+                "is_trigger": False,
+                "name": "白区竞技场",
+                "description": "自动挑战白区竞技场周期关卡并领取阶段奖励",
+                "group_name": "副本",
+                "raw_group_name": "副本",
+                "group_icon": "PLAY",
+                "workspace_id": "03_OPERATIONS",
+                "tab_id": "DUNGEON",
+                "daily_section": "",
+                "daily_roster": None,
+                "support_multi_account": True,
+                "account_config_blacklist": [],
+                "account_config_whitelist": [],
+                "account_config_defaults": {},
+                "default_config": {"挑战次数": 3, "自动领取奖励": True},
+                "config_description": {"挑战次数": "单次运行的挑战轮数", "自动领取奖励": "完成后自动领取积分奖励"},
+                "config_type": {},
+                "default_config_group": {},
+                "introspect_note": "union_upstream",
+            })
+
+        global_configs: list[dict[str, Any]] = [
+            {
+                "name": "Basic Options",
+                "title": "基础选项",
+                "description": "快捷键、捕获后端、退出行为与界面主题设置",
+                "target_tab": "SETTINGS",
+                "default_config": {
+                    "开始/暂停快捷键": "F9",
+                    "截图方式": "Windows Graphics Capture (WGC)",
+                    "后台交互模式": "PostMessage (后台优先)",
+                    "完成后动作": "保持待机",
+                    "遮挡左下角UID": True,
+                    "显示局内战术覆盖层": True,
+                    "界面主题": "Dark",
+                    "界面语言": "zh_CN",
+                },
+                "config_description": {
+                    "开始/暂停快捷键": "全局热键，支持 F9 / F10 / F11 / F12",
+                    "截图方式": "WGC 低开销直捕、PrintWindow 后台渲染或 BitBlt 桌面捕获",
+                    "后台交互模式": "无焦点发送键鼠消息，必要视角旋转时瞬时保存并恢复光标",
+                    "完成后动作": "一条龙结束后的系统动作",
+                    "遮挡左下角UID": "截图、诊断包及覆盖层自动遮蔽左下角 UID 区域",
+                    "显示局内战术覆盖层": "在游戏窗口上方绘制识别框与导航方向箭头",
+                    "界面主题": "切换 Endfield Tactical 深色 / 浅色战术主题",
+                    "界面语言": "支持简体中文、English、繁體中文、日本語",
+                },
+                "config_type": {
+                    "开始/暂停快捷键": {"type": "drop_down", "options": ["F9", "F10", "F11", "F12"]},
+                    "截图方式": {
+                        "type": "drop_down",
+                        "options": [
+                            "Windows Graphics Capture (WGC)",
+                            "PrintWindow (PW_RENDERFULLCONTENT)",
+                            "BitBlt (GDI Desktop)",
+                        ],
+                    },
+                    "后台交互模式": {
+                        "type": "drop_down",
+                        "options": ["PostMessage (后台优先)", "SendInput (前台瞬切并恢复光标)"],
+                    },
+                    "完成后动作": {
+                        "type": "drop_down",
+                        "options": ["保持待机", "关闭游戏", "退出程序", "关闭游戏并退出", "系统休眠", "系统关机"],
+                    },
+                    "界面主题": {"type": "drop_down", "options": ["Dark", "Light"]},
+                    "界面语言": {"type": "drop_down", "options": ["zh_CN", "en_US", "zh_TW", "ja_JP"]},
+                },
+            }
+        ]
+
+        for opt in raw_cfg.get("global_configs", []):
+            oname = str(getattr(opt, "name", "") or "")
+            target_tab = "NOTICE" if "Email" in oname else "GLOBAL"
+            global_configs.append({
+                "name": oname,
+                "title": oname,
+                "description": str(getattr(opt, "description", "") or ""),
+                "target_tab": target_tab,
+                "default_config": sanitize_json(dict(getattr(opt, "default_config", {}) or {})),
+                "config_description": sanitize_json(dict(getattr(opt, "config_description", {}) or {})),
+                "config_type": sanitize_json(dict(getattr(opt, "config_type", {}) or {})),
+            })
+
+        existing_gc_names = {g["name"] for g in global_configs}
+
+        try:
+            bc_mod = importlib.import_module("src.core.BattleConfig")
+            bc_name = getattr(bc_mod, "BATTLE_CONFIG_NAME", "Battle Config")
+            bc_cfg = bc_mod.get_battle_config() if hasattr(bc_mod, "get_battle_config") else {}
+            if bc_name not in existing_gc_names:
+                global_configs.append({
+                    "name": bc_name,
+                    "title": "全局战斗排轴配置",
+                    "description": "伤害优先排轴、技能白名单、固定序列与实时条件 AST",
+                    "target_tab": "GLOBAL",
+                    "default_config": sanitize_json(dict(getattr(bc_mod, "DEFAULT_BATTLE_CONFIG", dict(bc_cfg)) or dict(bc_cfg))),
+                    "config_description": sanitize_json(dict(getattr(bc_mod, "BATTLE_CONFIG_DESCRIPTION", {}) or {})),
+                    "config_type": sanitize_json(dict(getattr(bc_mod, "BATTLE_CONFIG_TYPE", {}) or {})),
+                })
+                existing_gc_names.add(bc_name)
+        except Exception:
+            pass
+
+        try:
+            gcs = importlib.import_module("src.core.global_config_store")
+            for const_k, title_zh in [("KEY_CONFIG_NAME", "游戏按键映射配置"), ("ENSURE_MAIN_ONCE_ACTION_SLEEP_NAME", "全局动作间隔与置顶")]:
+                cname = getattr(gcs, const_k, None)
+                if cname and cname not in existing_gc_names and hasattr(gcs, "get_global_config"):
+                    cobj = gcs.get_global_config(cname)
+                    global_configs.append({
+                        "name": str(cname),
+                        "title": title_zh,
+                        "description": title_zh,
+                        "target_tab": "GLOBAL",
+                        "default_config": sanitize_json(dict(cobj)),
+                        "config_description": {},
+                        "config_type": {},
+                    })
+                    existing_gc_names.add(str(cname))
+        except Exception:
+            pass
+
+        for mod_n, attr_n, t_tab in [
+            ("src.core.RegionConfig", "region_config_option", "GLOBAL"),
+            ("src.core.email_config", "email_config_option", "NOTICE"),
+        ]:
+            try:
+                m = importlib.import_module(mod_n)
+                opt = getattr(m, attr_n, None)
+                if opt and opt.name not in existing_gc_names:
+                    global_configs.append({
+                        "name": opt.name,
+                        "title": opt.description or opt.name,
+                        "description": str(opt.description or ""),
+                        "target_tab": t_tab,
+                        "default_config": sanitize_json(dict(opt.default_config or {})),
+                        "config_description": sanitize_json(dict(opt.config_description or {})),
+                        "config_type": sanitize_json(dict(opt.config_type or {})),
+                    })
+                    existing_gc_names.add(opt.name)
+            except Exception:
+                pass
+
+        for mod_n, name_k, def_k, desc_k, type_k, title_zh in [
+            ("src.core.NavConfig", "NAV_CONFIG_NAME", "DEFAULT_NAV_CONFIG", "NAV_CONFIG_DESCRIPTION", "NAV_CONFIG_TYPE", "全局导航与网格配置"),
+            ("src.core.PositionConfig", "POSITION_CONFIG_NAME", "DEFAULT_POSITION_CONFIG", "POSITION_CONFIG_DESCRIPTION", "POSITION_CONFIG_TYPE", "全局视觉与世界定位配置"),
+        ]:
+            try:
+                m = importlib.import_module(mod_n)
+                nm = getattr(m, name_k)
+                if nm not in existing_gc_names:
+                    global_configs.append({
+                        "name": nm,
+                        "title": title_zh,
+                        "description": title_zh,
+                        "target_tab": "GLOBAL",
+                        "default_config": sanitize_json(dict(getattr(m, def_k, {}) or {})),
+                        "config_description": sanitize_json(dict(getattr(m, desc_k, {}) or {})),
+                        "config_type": sanitize_json(dict(getattr(m, type_k, {}) or {})),
+                    })
+                    existing_gc_names.add(nm)
+            except Exception:
+                pass
+
+        i18n: dict[str, dict[str, str]] = {"zh_CN": {}, "en_US": {}, "zh_TW": {}, "ja_JP": {}}
+        cfg_tr = raw_cfg.get("locale_translations") or raw_cfg.get("translations") or {}
+        if isinstance(cfg_tr, dict):
+            for loc, mapping in cfg_tr.items():
+                if isinstance(mapping, dict):
+                    i18n.setdefault(loc, {}).update({str(k): str(v) for k, v in mapping.items()})
+
+        lang_dir = skin_root / "assets" / "lang"
+        if lang_dir.is_dir():
+            for jf in sorted(lang_dir.glob("*.json")):
+                try:
+                    jdata = json.loads(jf.read_text(encoding="utf-8"))
+                    if isinstance(jdata, dict):
+                        for loc, mapping in jdata.items():
+                            if loc in ("zh_CN", "en_US", "zh_TW", "ja_JP") and isinstance(mapping, dict):
+                                for k, v in mapping.items():
+                                    if isinstance(v, str):
+                                        i18n.setdefault(loc, {})[str(k)] = v
+                except Exception:
+                    pass
+
+        return {
+            "version": str(getattr(cfg_mod, "version", "v2.4.12") or "v2.4.12"),
+            "app_name": "OK-EF",
+            "window_title": "OK-EF · ENDFIELD TACTICAL CONSOLE",
+            "supported_resolution": {
+                "ratio": "16:9",
+                "min_size": [1280, 720],
+                "window_exe": "Endfield.exe",
+                "window_class": "UnityWndClass",
+            },
+            "links": {
+                "github": "https://github.com/AliceJump/ok-end-field",
+                "discord": "https://discord.gg/vVyCatEBgA",
+                "sponsor_zh": "https://afdian.com/a/AliceJump",
+                "sponsor_global": "https://www.paypal.com/ncp/payment/JWQBH7JZKNGCQ",
+                "share": "https://1drv.ms/f/c/0c7567d06cc5b5f3/IgAudOtrzHPVT6sJgWeWSiByAZNvwAzcehIdj3hEcprRlP0?e=nsEBmm",
+                "faq_zh": "https://ok-script.com/ok-end-field/docs/guides/troubleshooting/",
+                "faq_en": "https://ok-script.com/ok-end-field/en/docs/guides/troubleshooting/",
+                "qq_group": "https://qm.qq.com/q/NcWHQU6q8k",
+                "qq_channel": "https://pd.qq.com/s/djmm6l44y",
+            },
+            "daily_fixed_order": DAILY_FIXED_CLASS_ORDER,
+            "daily_group_map": daily_roster_map,
+            "tasks": tasks,
+            "global_configs": global_configs,
+            "i18n": i18n,
+        }
+    finally:
+        sys.argv[0] = old_argv0
+        os.chdir(old_cwd)
+        if junction_assets.exists():
+            subprocess.run(["cmd.exe", "/c", "rmdir", str(junction_assets)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _encode_png_lossless(crop_rgba) -> bytes:
+    from PIL import Image
+
+    orig_rgba = crop_rgba.tobytes()
+    b0 = io.BytesIO()
+    crop_rgba.save(b0, format="PNG", optimize=True, compress_level=9)
+    best = b0.getvalue()
+
+    alpha_min, alpha_max = crop_rgba.getextrema()[3]
+    if alpha_min == 255 and alpha_max == 255:
+        rgb = crop_rgba.convert("RGB")
+        b1 = io.BytesIO()
+        rgb.save(b1, format="PNG", optimize=True, compress_level=9)
+        c1 = b1.getvalue()
+        if len(c1) < len(best) and Image.open(io.BytesIO(c1)).convert("RGBA").tobytes() == orig_rgba:
+            best = c1
+
+        cols = rgb.getcolors(maxcolors=256)
+        if cols is not None:
+            uniq_colors = [c[1] for c in cols]
+            color_to_idx = {rgb_val: idx for idx, rgb_val in enumerate(uniq_colors)}
+            pal_img = Image.new("P", rgb.size)
+            flat_pal = []
+            for r_v, g_v, b_v in uniq_colors:
+                flat_pal.extend((r_v, g_v, b_v))
+            flat_pal.extend([0] * (768 - len(flat_pal)))
+            pal_img.putpalette(flat_pal)
+            pal_img.putdata([color_to_idx[px] for px in rgb.getdata()])
+            b2 = io.BytesIO()
+            pal_img.save(b2, format="PNG", optimize=True, compress_level=9)
+            c2 = b2.getvalue()
+            if len(c2) < len(best) and Image.open(io.BytesIO(c2)).convert("RGBA").tobytes() == orig_rgba:
+                best = c2
+
+    return best
+
+
+def crop_coco_templates(skin_root: Path) -> tuple[dict[str, bytes], dict[str, Any], int, int]:
+    from PIL import Image
+
+    coco_path = skin_root / "assets" / "coco_annotations.json"
+    coco = json.loads(coco_path.read_text(encoding="utf-8"))
+    images_by_id = {img["id"]: img for img in coco.get("images", [])}
+    cats_by_id = {cat["id"]: cat["name"] for cat in coco.get("categories", [])}
+
+    img_dir = skin_root / "assets" / "images"
+    raw_images_bytes = sum(p.stat().st_size for p in img_dir.glob("*.png"))
+
+    loaded_imgs: dict[int, Image.Image] = {}
+    cropped_files: dict[str, bytes] = {}
+    meta: dict[str, Any] = {}
+
+    for ann in coco.get("annotations", []):
+        cat_name = cats_by_id.get(ann["category_id"], f"cat_{ann['category_id']}")
+        img_info = images_by_id.get(ann["image_id"])
+        if not img_info:
+            continue
+        img_id = img_info["id"]
+        if img_id not in loaded_imgs:
+            fname = Path(img_info["file_name"]).name
+            p = img_dir / fname
+            if not p.is_file():
+                continue
+            loaded_imgs[img_id] = Image.open(p).convert("RGBA")
+        im = loaded_imgs[img_id]
+        rw, rh = im.size
+        bx, by, bw, bh = ann["bbox"]
+        x0 = max(0, min(rw - 1, int(round(bx))))
+        y0 = max(0, min(rh - 1, int(round(by))))
+        x1 = max(x0 + 1, min(rw, int(round(bx + bw))))
+        y1 = max(y0 + 1, min(rh, int(round(by + bh))))
+
+        crop = im.crop((x0, y0, x1, y1))
+        png_bytes = _encode_png_lossless(crop)
+
+        key = cat_name
+        suffix = 1
+        while f"templates/{key}.png" in cropped_files:
+            suffix += 1
+            key = f"{cat_name}__v{suffix}"
+
+        cropped_files[f"templates/{key}.png"] = png_bytes
+        meta[key] = {
+            "category": cat_name,
+            "x": x0,
+            "y": y0,
+            "w": x1 - x0,
+            "h": y1 - y0,
+            "ref_w": rw,
+            "ref_h": rh,
+            "norm_box": [round(x0 / rw, 6), round(y0 / rh, 6), round((x1 - x0) / rw, 6), round((y1 - y0) / rh, 6)],
+        }
+
+    for im in loaded_imgs.values():
+        im.close()
+
+    cropped_bytes = sum(len(v) for v in cropped_files.values())
+    return cropped_files, meta, raw_images_bytes, cropped_bytes
+
+
+def pack_nav_grids(skin_root: Path) -> dict[str, bytes]:
+    import numpy as np
+
+    nav_dir = skin_root / "assets" / "nav-grid-data" / "navigation"
+    out: dict[str, bytes] = {}
+    if not nav_dir.is_dir():
+        return out
+
+    for jf in ("levels.json", "links.json", "dataset.json"):
+        p = nav_dir / jf
+        if p.is_file():
+            out[f"nav/{jf}"] = p.read_bytes()
+
+    for npz_path in sorted(nav_dir.glob("*.grid.npz")):
+        try:
+            with np.load(npz_path, allow_pickle=False) as z:
+                keys = list(z.files)
+                grid_arr = None
+                for cand in ("grid", "cells", "occupancy", "mask", "data"):
+                    if cand in z:
+                        grid_arr = np.asarray(z[cand], dtype=np.uint8)
+                        break
+                if grid_arr is None:
+                    for k in keys:
+                        arr = z[k]
+                        if arr.ndim == 2:
+                            grid_arr = np.asarray(arr, dtype=np.uint8)
+                            break
+                if grid_arr is None or grid_arr.ndim != 2:
+                    continue
+                h, w = grid_arr.shape
+                ox = float(z["origin_x"]) if "origin_x" in z else (float(z["origin"][0]) if "origin" in z else 0.0)
+                oy = float(z["origin_y"]) if "origin_y" in z else (float(z["origin"][1]) if "origin" in z else 0.0)
+                res = float(z["resolution"]) if "resolution" in z else (float(z["cell_size"]) if "cell_size" in z else 1.0)
+                raw_cells = grid_arr.tobytes()
+                comp_cells = zlib.compress(raw_cells, level=9)
+                header = struct.pack("<4sIIfffII", b"OEFG", w, h, ox, oy, res, len(raw_cells), len(comp_cells))
+                stem = npz_path.name.replace(".grid.npz", "")
+                out[f"nav/{stem}.efgrid"] = header + comp_cells
+        except Exception:
+            out[f"nav/{npz_path.name}"] = npz_path.read_bytes()
+    return out
+
+
+def build_pak(entries: dict[str, bytes], out_pak: Path) -> tuple[int, int]:
+    sorted_items = sorted(entries.items(), key=lambda kv: fnv1a64(kv[0]))
+    buf = bytearray(32)
+
+    index_rows = []
+    str_table = bytearray()
+    compressed_cnt = 0
+
+    for vpath, raw in sorted_items:
+        pad = (8 - (len(buf) % 8)) % 8
+        if pad:
+            buf.extend(b"\x00" * pad)
+        comp = zlib.compress(raw, level=9)
+        if len(comp) + 16 < len(raw):
+            stored = comp
+            flags = PAK_FLAG_ZLIB
+            compressed_cnt += 1
+        else:
+            stored = raw
+            flags = 0
+        data_off = len(buf)
+        buf.extend(stored)
+        crc = binascii.crc32(stored) & 0xFFFFFFFF
+        pbytes = vpath.encode("utf-8")
+        p_off = len(str_table)
+        str_table.extend(pbytes)
+        index_rows.append((fnv1a64(vpath), data_off, len(stored), len(raw), crc, p_off, len(pbytes), flags))
+
+    str_off = len(buf)
+    buf.extend(str_table)
+    pad = (8 - (len(buf) % 8)) % 8
+    if pad:
+        buf.extend(b"\x00" * pad)
+    idx_off = len(buf)
+    for row in index_rows:
+        buf.extend(struct.pack("<QQIIIIHH", *row))
+
+    struct.pack_into("<4sIIQQI", buf, 0, PAK_MAGIC, PAK_VERSION, len(index_rows), idx_off, str_off, 0)
+    out_pak.parent.mkdir(parents=True, exist_ok=True)
+    out_pak.write_bytes(bytes(buf))
+    return len(buf), compressed_cnt
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--skin-root", type=Path, default=Path(r"D:\items\project\github_project\ok-end-field-okscript3-skin"))
+    ap.add_argument("--upstream-root", type=Path, default=Path(r"D:\items\project\github_project\ok-end-field"))
+    ap.add_argument("--out-pak", type=Path, default=Path(r"D:\items\project\github_project\ok-ef-lite\dist\okef.pak"))
+    ap.add_argument("--out-audit", type=Path, default=Path(r"D:\items\project\github_project\ok-ef-lite\build\slim_audit.json"))
+    args = ap.parse_args()
+
+    proj_dir = Path(__file__).resolve().parent.parent
+    for base in (proj_dir, proj_dir / "tools"):
+        for stray in ("logs", "configs", "cache"):
+            sp = base / stray
+            if sp.is_dir():
+                shutil.rmtree(sp, ignore_errors=True)
+
+    skin_root = args.skin_root.resolve()
+    upstream_root = args.upstream_root.resolve()
+
+    manifest = introspect_repo(skin_root, upstream_root)
+    cropped_pngs, tpl_meta, raw_img_bytes, cropped_img_bytes = crop_coco_templates(skin_root)
+    nav_entries = pack_nav_grids(skin_root)
+
+    pak_entries: dict[str, bytes] = {}
+    pak_entries["manifest.json"] = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    pak_entries["templates_meta.json"] = json.dumps(tpl_meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    pak_entries.update(cropped_pngs)
+    pak_entries.update(nav_entries)
+
+    direct_files = {
+        "fonts/Saira.ttf": skin_root / "src" / "gui" / "assets" / "Saira.ttf",
+        "icons/icon.png": skin_root / "icons" / "icon.png",
+        "vision/arrow.png": skin_root / "assets" / "arrow.png",
+        "vision/dead_marker.png": skin_root / "assets" / "data" / "squad" / "dead_marker.png",
+        "ocr/ocr_text_fix.json": skin_root / "assets" / "ocr_fix" / "ocr_text_fix.json",
+        "data/weapon_data.csv": skin_root / "assets" / "weapon_data.csv",
+        "data/characters.json": skin_root / "assets" / "data" / "characters.json",
+        "data/world_map.json": skin_root / "assets" / "data" / "world_map.json",
+        "data/delivery_area.json": skin_root / "assets" / "data" / "delivery_area.json",
+        "data/camera_input_profile.json": skin_root / "assets" / "data" / "camera_input_profile.json",
+        "data/client_loadout_data.json": skin_root / "assets" / "data" / "client_loadout_data.json",
+        "data/item_names.json": skin_root / "assets" / "items" / "map" / "item_names.json",
+        "html/daily_summary_email.html": skin_root / "assets" / "html" / "daily_summary_email.html",
+        "html/email_style.css": skin_root / "assets" / "html" / "email_style.css",
+        "html/test_email.html": skin_root / "assets" / "html" / "test_email.html",
+    }
+    for vpath, fpath in direct_files.items():
+        if fpath.is_file():
+            pak_entries[vpath] = fpath.read_bytes()
+
+    builds_dir = skin_root / "assets" / "data" / "character_builds"
+    if builds_dir.is_dir():
+        builds = {}
+        for bf in sorted(builds_dir.glob("*.json")):
+            try:
+                builds[bf.stem] = json.loads(bf.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        pak_entries["data/character_builds.json"] = json.dumps(builds, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    cskills_dir = skin_root / "assets" / "data" / "character_skills"
+    if cskills_dir.is_dir():
+        skills_summary = {}
+        for sf in sorted(cskills_dir.glob("*.json")):
+            try:
+                sdata = json.loads(sf.read_text(encoding="utf-8"))
+                skills_summary[sf.stem] = {
+                    "name": sdata.get("name", sf.stem),
+                    "element": sdata.get("element", ""),
+                    "weapon_type": sdata.get("weapon_type", ""),
+                    "battle_skill_cost": sdata.get("battle_skill_cost", 1.0),
+                    "ult_cost": sdata.get("ult_cost", 100.0),
+                    "combo_cooldown": sdata.get("combo_cooldown", 12.0),
+                }
+            except Exception:
+                pass
+        pak_entries["data/character_skills_summary.json"] = json.dumps(
+            skills_summary, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+
+    icons_dir = skin_root / "assets" / "ui" / "material_icons"
+    if icons_dir.is_dir():
+        for svg in sorted(icons_dir.glob("*.svg")):
+            pak_entries[f"ui/icons/{svg.name}"] = svg.read_bytes()
+
+    pak_size, comp_cnt = build_pak(pak_entries, args.out_pak.resolve())
+
+    for base in (proj_dir, proj_dir / "tools"):
+        for stray in ("logs", "configs", "cache"):
+            sp = base / stray
+            if sp.is_dir():
+                shutil.rmtree(sp, ignore_errors=True)
+
+    onetime_cnt = sum(1 for t in manifest["tasks"] if not t["is_trigger"])
+    trigger_cnt = sum(1 for t in manifest["tasks"] if t["is_trigger"])
+    failed_introspect = [
+        f"{t['class_name']}: {t['introspect_note']}"
+        for t in manifest["tasks"]
+        if t.get("introspect_note") and t["introspect_note"] != "union_upstream"
+    ]
+    total_cfg_fields = sum(len(t.get("default_config") or {}) for t in manifest["tasks"])
+    audit = {
+        "pak_size_bytes": pak_size,
+        "pak_zlib_compressed_entries": comp_cnt,
+        "manifest_json_bytes": len(pak_entries["manifest.json"]),
+        "pak_entry_count": len(pak_entries),
+        "onetime_tasks_count": onetime_cnt,
+        "trigger_tasks_count": trigger_cnt,
+        "total_tasks_count": len(manifest["tasks"]),
+        "total_task_config_fields": total_cfg_fields,
+        "failed_introspect": failed_introspect,
+        "global_configs_count": len(manifest["global_configs"]),
+        "cropped_templates_count": len(cropped_pngs),
+        "raw_screenshots_bytes": raw_img_bytes,
+        "cropped_templates_bytes": cropped_img_bytes,
+        "template_pruning_ratio_pct": round((1.0 - cropped_img_bytes / max(1, raw_img_bytes)) * 100.0, 2),
+        "nav_entries_count": len(nav_entries),
+    }
+    args.out_audit.parent.mkdir(parents=True, exist_ok=True)
+    args.out_audit.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(audit, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

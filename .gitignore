@@ -1,0 +1,9 @@
+/build/
+/dist/logs/
+/dist/configs/
+__pycache__/
+*.pyc
+*.tmp
+*.obj
+*.pdb
+*.res
