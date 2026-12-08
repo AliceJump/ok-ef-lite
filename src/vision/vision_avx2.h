@@ -81,7 +81,6 @@ struct CombatHudSnapshot {
 
 // Win32 WIC PNG/JPEG codecs (zero external libraries)
 bool wic_decode_memory(const void* data, std::size_t size, FrameBuffer& out);
-bool wic_decode_file(const std::filesystem::path& path, FrameBuffer& out);
 bool wic_encode_png_file(const ImageView& img, const std::filesystem::path& path);
 bool wic_encode_png_memory(const ImageView& img, std::vector<std::uint8_t>& out);
 
@@ -95,14 +94,16 @@ ArrowHeadingResult detect_arrow_heading(const ImageView& minimap_center, const I
 // Game HUD & Privacy functions
 CombatHudSnapshot analyze_combat_hud(const ImageView& frame);
 void apply_uid_privacy_mask(FrameBuffer& frame);
-std::uint64_t compute_dhash64(const ImageView& img) noexcept;
-int hamming_distance64(std::uint64_t a, std::uint64_t b) noexcept;
+double calculate_color_percentage(const ImageView& frame, RectI roi,
+                                  std::uint8_t r_min, std::uint8_t r_max,
+                                  std::uint8_t g_min, std::uint8_t g_max,
+                                  std::uint8_t b_min, std::uint8_t b_max) noexcept;
 double compute_frame_luma_diff(const ImageView& a, const ImageView& b) noexcept;
 
 struct TemplateMeta {
     std::string key;
     std::string category;
-    int x{0}, y{0}, w{0}, h{0};
+    int w{0}, h{0};
     int ref_w{1920}, ref_h{1080};
     NormBox norm_box{};
 };
@@ -119,6 +120,10 @@ public:
 
     MatchHit find_one(const ImageView& frame, std::string_view template_name, double threshold = 0.78,
                       bool use_default_roi = true, int roi_pad = 36);
+    MatchHit find_in_roi(const ImageView& frame, std::string_view template_name, RectI custom_roi,
+                         double threshold = 0.78);
+    std::vector<MatchHit> find_all(const ImageView& frame, std::string_view template_name, RectI custom_roi = {},
+                                   double threshold = 0.78, int max_hits = 12);
 
 private:
     const PakArchive* pak_{nullptr};

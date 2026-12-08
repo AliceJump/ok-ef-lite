@@ -24,7 +24,9 @@ public:
     bool create_and_show(HINSTANCE hinst, int cmd_show = SW_SHOW);
     int run_message_loop();
 
+#ifdef OKEF_ENABLE_PREVIEW
     bool render_headless_previews(const std::filesystem::path& out_dir);
+#endif
 
     void switch_workspace(int ws_index, int tab_index = 0);
     void set_dark_theme(bool is_dark);
@@ -61,7 +63,7 @@ private:
     void render_ws_daily(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body);
     void render_ws_operations(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body);
     void render_ws_automation(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body);
-    void render_ws_developer(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body);
+    void render_ws_diagnostics(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body);
     void render_ws_plugins(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body);
 
     void render_config_fields(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& area,
@@ -111,10 +113,6 @@ private:
     int selected_global_cfg_idx_{0};
     int selected_account_idx_{0};
     int selected_account_task_idx_{0};
-    int selected_template_idx_{0};
-    std::string template_test_status_;
-    std::string code_expr_input_{"status"};
-    std::string code_expr_output_;
     std::string toast_banner_;
     std::chrono::steady_clock::time_point toast_until_{};
 

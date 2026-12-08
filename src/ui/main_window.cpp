@@ -50,14 +50,11 @@ const std::vector<WorkspaceSpec>& workspace_specs() {
         {L"04", L"04 · AUTOMATION", L"自动化调度", {
             {L"SCHEDULE", L"计划任务"},
             {L"SCRIPTS", L"脚本"},
-            {L"TEMPLATES", L"模板"},
         }},
-        {L"05", L"05 · DEVELOPER", L"开发者工具", {
-            {L"DIAGNOSIS", L"诊断"},
-            {L"LOGS", L"日志"},
-            {L"DEBUG", L"调试"},
-            {L"CODE", L"运行代码"},
-            {L"TOOLS", L"工具与调试"},
+        {L"05", L"05 · LOGS & DIAG", L"日志与诊断", {
+            {L"LOGS", L"运行日志"},
+            {L"DIAGNOSIS", L"诊断导出"},
+            {L"CACHE", L"缓存与覆盖层"},
         }},
         {L"06", L"06 · PLUGINS", L"插件", {
             {L"PLUGINS", L"插件"},
@@ -328,6 +325,7 @@ void MainWindow::paint_hwnd() {
     }
 }
 
+#ifdef OKEF_ENABLE_PREVIEW
 bool MainWindow::render_headless_previews(const std::filesystem::path& out_dir) {
     if (!d2d_.init(pak_) || !d2d_.wic_factory() || !d2d_.d2d_factory())
         return false;
@@ -396,14 +394,15 @@ bool MainWindow::render_headless_previews(const std::filesystem::path& out_dir) 
     switch_workspace(0, 2);
     bool ok4 = save_shot(out_dir / "04_accounts_dark.png", 1440, 900);
 
-    // 5. Dark Templates Browser
-    switch_workspace(3, 2);
-    bool ok5 = save_shot(out_dir / "05_templates_dark.png", 1440, 900);
+    // 5. Dark Logs & Diagnostics Workspace
+    switch_workspace(4, 1);
+    bool ok5 = save_shot(out_dir / "05_diagnostics_dark.png", 1440, 900);
 
     engine_.templates().trim_cache();
     pak_.evict_all_except("fonts/Saira.ttf");
     return ok1 && ok2 && ok3 && ok4 && ok5;
 }
+#endif
 
 void MainWindow::render_scene(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, float w, float h) {
     zones_.clear();
@@ -796,7 +795,7 @@ void MainWindow::render_workspace(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* b
     case 1: render_ws_daily(rt, br, body); break;
     case 2: render_ws_operations(rt, br, body); break;
     case 3: render_ws_automation(rt, br, body); break;
-    case 4: render_ws_developer(rt, br, body); break;
+    case 4: render_ws_diagnostics(rt, br, body); break;
     case 5: render_ws_plugins(rt, br, body); break;
     }
 
@@ -1198,10 +1197,10 @@ void MainWindow::render_ws_system(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* b
                        D2D1::RectF(card.left + 20.f, card.top + 38.f, card.right - 20.f, card.top + 70.f), pal_.text);
 
         std::wstring spec_lines =
-            L"• 运行时裁剪：彻底移除 Python 3.12 + PySide6 + QtWebEngine (~180MB) + OpenVINO (~320MB) + ONNXRuntime + OpenCV\n"
-            L"• 推理引擎：纯 C++20 AVX2+FMA 量化引擎 (.oknn) — YOLOv8 Q4 + PP-OCR Q8 无损字节洗牌 LZMA 按需加载与即时回收\n"
-            L"• 资产映射：CreateFileMappingW 零拷贝 okef.pak — 固实无损 297 项 COCO 模板、内嵌 Saira 战术字体与稀疏分页 A* 导航\n"
-            L"• 界面还原：Direct2D 1.3 + DirectWrite 1:1 复刻 Endfield Tactical UI (Tri-Strip、280ms 信号黄擦除按钮、等高线、战术抽屉)";
+            std::wstring(L"• 运行时裁剪：彻底移除 Python 3.12 + PySide6 + QtWebEngine (~180MB) + OpenVINO (~320MB) + ONNXRuntime + OpenCV\n")
+            + L"• 推理引擎：纯 C++20 AVX2+FMA 量化引擎 (.oknn) — YOLOv8 Q4 + PP-OCR Q8 无损字节洗牌 LZMA 按需加载与即时回收\n"
+            + L"• 资产映射：CreateFileMappingW 零拷贝 okef.pak — 固实无损 " + std::to_wstring(engine_.templates().names().size()) + L" 项用户任务模板、内嵌 Saira 战术字体与稀疏分页 A* 导航\n"
+            + L"• 界面还原：Direct2D 1.3 + DirectWrite 1:1 复刻 Endfield Tactical UI (Tri-Strip、280ms 信号黄擦除按钮、等高线、战术抽屉)";
         d2d_.draw_text(rt, br, spec_lines, d2d_.fmt_mono(),
                        D2D1::RectF(card.left + 20.f, card.top + 80.f, card.right - 20.f, card.top + 195.f), pal_.muted,
                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -1511,7 +1510,7 @@ void MainWindow::render_ws_operations(ID2D1RenderTarget* rt, ID2D1SolidColorBrus
 }
 
 void MainWindow::render_ws_automation(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body) {
-    const int tab = std::clamp(active_tab_[3], 0, 2);
+    const int tab = std::clamp(active_tab_[3], 0, 1);
     max_scroll_y_ = 0.0f;
 
     if (tab == 0) {
@@ -1565,7 +1564,7 @@ void MainWindow::render_ws_automation(ID2D1RenderTarget* rt, ID2D1SolidColorBrus
                 sy += 58.f;
             }
         }
-    } else if (tab == 1) {
+    } else {
         // SCRIPTS: Custom JSON Script Runner
         auto scripts = engine_.list_scripts();
         D2D1_RECT_F hdr = D2D1::RectF(body.left, body.top, body.right, body.top + 66.f);
@@ -1600,157 +1599,14 @@ void MainWindow::render_ws_automation(ID2D1RenderTarget* rt, ID2D1SolidColorBrus
             zones_.push_back({zid, run_r, true, [this, spath]() { engine_.run_script(spath); }, {}});
             sy += 70.f;
         }
-    } else {
-        // TEMPLATES: Pre-cropped 297 COCO Template Visual Inspector & AVX2 ZNCC Live Matcher!
-        auto names = engine_.templates().names();
-        if (names.empty()) return;
-        selected_template_idx_ = std::clamp(selected_template_idx_, 0, static_cast<int>(names.size()) - 1);
-
-        const float list_w = 300.0f;
-        D2D1_RECT_F left_r = D2D1::RectF(body.left, body.top, body.left + list_w, body.bottom);
-        D2D1_RECT_F right_r = D2D1::RectF(body.left + list_w + 16.f, body.top, body.right, body.bottom);
-
-        br->SetColor(pal_.panel); rt->FillRectangle(left_r, br);
-        br->SetColor(pal_.border); rt->DrawRectangle(left_r, br, 1.f);
-
-        rt->PushAxisAlignedClip(left_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        float ly = left_r.top + 6.f - scroll_y_;
-        for (int i = 0; i < static_cast<int>(names.size()); ++i) {
-            D2D1_RECT_F ir = D2D1::RectF(left_r.left + 6.f, ly, left_r.right - 6.f, ly + 28.f);
-            if (ir.bottom >= left_r.top && ir.top <= left_r.bottom) {
-                bool sel = (i == selected_template_idx_);
-                if (sel) {
-                    d2d_.fill_cut_rect(rt, br, ir, 5.f, pal_.signal);
-                } else if (hovered_zone_id_ == ("tpl_" + std::to_string(i))) {
-                    br->SetColor(pal_.hover); rt->FillRectangle(ir, br);
-                }
-                d2d_.draw_text(rt, br, utf8_to_wide(names[i]), d2d_.fmt_code(),
-                               D2D1::RectF(ir.left + 8.f, ir.top, ir.right - 6.f, ir.bottom),
-                               sel ? pal_.on_signal : pal_.text);
-                zones_.push_back({"tpl_" + std::to_string(i), ir, false, [this, i]() {
-                    selected_template_idx_ = i;
-                    template_test_status_.clear();
-                    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-                }, {}});
-            }
-            ly += 30.0f;
-        }
-        rt->PopAxisAlignedClip();
-        max_scroll_y_ = std::max(0.0f, static_cast<float>(names.size()) * 30.0f + 12.f - (left_r.bottom - left_r.top));
-
-        // Right preview panel
-        br->SetColor(pal_.panel); rt->FillRectangle(right_r, br);
-        br->SetColor(pal_.border); rt->DrawRectangle(right_r, br, 1.f);
-        d2d_.draw_panel_tab(rt, br, right_r, pal_);
-
-        const std::string& cur_name = names[selected_template_idx_];
-        const TemplateMeta* m = engine_.templates().meta(cur_name);
-        const FrameBuffer* img = engine_.templates().get_image(cur_name);
-
-        d2d_.draw_text(rt, br, L"PRE-CROPPED TEMPLATE INSPECTOR · 零拷贝 okef.pak 模板预览", d2d_.fmt_eyebrow(),
-                       D2D1::RectF(right_r.left + 20.f, right_r.top + 16.f, right_r.right - 20.f, right_r.top + 32.f), pal_.muted);
-        d2d_.draw_text(rt, br, utf8_to_wide(cur_name), d2d_.fmt_h1(),
-                       D2D1::RectF(right_r.left + 20.f, right_r.top + 34.f, right_r.right - 20.f, right_r.top + 66.f), pal_.text);
-
-        if (m) {
-            wchar_t mbuf[200]{};
-            std::swprintf(mbuf, 200, L"裁剪尺寸: %d × %d px  ·  参考基准: %d × %d  ·  归一化 ROI: [%.3f, %.3f, %.3f, %.3f]",
-                          m->w, m->h, m->ref_w, m->ref_h, m->norm_box.x, m->norm_box.y, m->norm_box.w, m->norm_box.h);
-            d2d_.draw_text(rt, br, mbuf, d2d_.fmt_code(),
-                           D2D1::RectF(right_r.left + 20.f, right_r.top + 70.f, right_r.right - 20.f, right_r.top + 92.f), pal_.muted);
-        }
-
-        D2D1_RECT_F stage = D2D1::RectF(right_r.left + 20.f, right_r.top + 104.f, right_r.right - 20.f, right_r.bottom - 76.f);
-        br->SetColor(pal_.canvas); rt->FillRectangle(stage, br);
-        br->SetColor(pal_.border); rt->DrawRectangle(stage, br, 1.f);
-
-        if (img && !img->empty()) {
-            if (ID2D1Bitmap* tbmp = d2d_.create_bitmap_from_frame(rt, img->view())) {
-                float avail_w = (stage.right - stage.left) - 32.f;
-                float avail_h = (stage.bottom - stage.top) - 32.f;
-                float sc = std::min({4.0f, avail_w / img->width, avail_h / img->height});
-                float dw = img->width * sc, dh = img->height * sc;
-                float cx = (stage.left + stage.right) * 0.5f, cy = (stage.top + stage.bottom) * 0.5f;
-                D2D1_RECT_F dst = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
-                rt->DrawBitmap(tbmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-                br->SetColor(pal_.signal);
-                rt->DrawRectangle(dst, br, 1.0f);
-                tbmp->Release();
-            }
-        }
-
-        D2D1_RECT_F test_btn = D2D1::RectF(right_r.left + 20.f, right_r.bottom - 58.f, right_r.left + 200.f, right_r.bottom - 22.f);
-        d2d_.draw_action_button(rt, br, test_btn, L"AVX2 ZNCC 实测匹配", pal_, button_wipe("tpl_test_btn"), true, false);
-        zones_.push_back({"tpl_test_btn", test_btn, true, [this, cur_name]() {
-            FrameBuffer fb;
-            if (device_.capture_frame(fb)) {
-                auto hit = engine_.templates().find_one(fb.view(), cur_name, 0.72);
-                char b[128]{};
-                std::snprintf(b, sizeof(b), "实时游戏帧匹配: %s (score=%.3f, box=%d,%d %dx%d)",
-                              hit.found ? "HIT" : "MISS", hit.score, hit.box.x, hit.box.y, hit.box.w, hit.box.h);
-                template_test_status_ = b;
-            } else if (const auto* self_img = engine_.templates().get_image(cur_name)) {
-                auto hit = match_template_zncc_avx2(self_img->view(), self_img->view(), 0.90);
-                char b[128]{};
-                std::snprintf(b, sizeof(b), "离线自检 ZNCC 核验通过 (score=%.4f)", hit.score);
-                template_test_status_ = b;
-            }
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-        }, {}});
-
-        if (!template_test_status_.empty()) {
-            d2d_.draw_text(rt, br, utf8_to_wide(template_test_status_), d2d_.fmt_code(),
-                           D2D1::RectF(test_btn.right + 16.f, test_btn.top, right_r.right - 20.f, test_btn.bottom), pal_.signal);
-        }
     }
 }
 
-void MainWindow::render_ws_developer(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body) {
-    const int tab = std::clamp(active_tab_[4], 0, 4);
+void MainWindow::render_ws_diagnostics(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const D2D1_RECT_F& body) {
+    const int tab = std::clamp(active_tab_[4], 0, 2);
     max_scroll_y_ = 0.0f;
 
     if (tab == 0) {
-        // DIAGNOSIS: System & Pruning Audit + One-Click SHA-256 Diagnosis Bundle Exporter
-        D2D1_RECT_F card = D2D1::RectF(body.left, body.top, body.right, body.top + 250.f);
-        br->SetColor(pal_.panel); rt->FillRectangle(card, br);
-        br->SetColor(pal_.border); rt->DrawRectangle(card, br, 1.f);
-        d2d_.draw_panel_tab(rt, br, card, pal_);
-
-        d2d_.draw_text(rt, br, L"RUNTIME & INFERENCE DIAGNOSTICS · 运行环境与诊断包导出", d2d_.fmt_h2(),
-                       D2D1::RectF(card.left + 20.f, card.top + 16.f, card.right - 20.f, card.top + 42.f), pal_.text);
-
-        wchar_t diag_txt[512]{};
-        std::swprintf(diag_txt, 512,
-                      L"okef.pak 内存映射状态: OPEN (%zu KB, %u 项资产, CRC32 校验就绪)\n"
-                      L"任务架构加载: %zu 项业务/调试任务 + %zu 组全局配置\n"
-                      L"模板与网格: %zu 项固实无损 COCO 模板 + %zu 张按需导航网格 (.efgrid)\n"
-                      L"神经网络引擎: Zero-DLL AVX2 Q4/Q8 (.oknn) · OCR=%ls · YOLOv8=%ls",
-                      pak_.file_size() / 1024, pak_.entry_count(),
-                      store_.tasks().size(), store_.global_configs().size(),
-                      engine_.templates().names().size(), engine_.nav().available_maps().size(),
-                      engine_.ocr().is_loaded() ? L"已驻留" : L"按需懒加载(0MB 空闲占用)",
-                      engine_.yolo().is_loaded() ? L"已驻留" : L"按需懒加载(0MB 空闲占用)");
-        d2d_.draw_text(rt, br, diag_txt, d2d_.fmt_mono(),
-                       D2D1::RectF(card.left + 20.f, card.top + 52.f, card.right - 20.f, card.top + 178.f), pal_.muted,
-                       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-
-        D2D1_RECT_F exp_r = D2D1::RectF(card.left + 20.f, card.top + 194.f, card.left + 240.f, card.top + 230.f);
-        d2d_.draw_action_button(rt, br, exp_r, L"生成脱敏诊断包 (SHA-256)", pal_, button_wipe("diag_export"), true, false);
-        zones_.push_back({"diag_export", exp_r, true, [this]() {
-            std::filesystem::path out_dir;
-            std::string err;
-            FrameBuffer fb = engine_.latest_captured_frame();
-            if (Win32Device::export_diagnostics_bundle(store_.config_dir().parent_path(), store_,
-                                                       fb.empty() ? nullptr : &fb,
-                                                       engine_.latest_detected_boxes_json(), out_dir, &err)) {
-                toast_banner_ = "诊断包已导出: " + wide_to_utf8(out_dir.filename().wstring());
-            } else {
-                toast_banner_ = "诊断导出失败: " + err;
-            }
-            toast_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-        }, {}});
-    } else if (tab == 1) {
         // LOGS: Live Tactical Console
         D2D1_RECT_F bar = D2D1::RectF(body.left, body.top, body.right, body.top + 40.f);
         D2D1_RECT_F clr_r = D2D1::RectF(bar.right - 104.f, bar.top + 4.f, bar.right, bar.bottom - 4.f);
@@ -1782,100 +1638,63 @@ void MainWindow::render_ws_developer(ID2D1RenderTarget* rt, ID2D1SolidColorBrush
                            D2D1::RectF(box.left + 12.f, ly, box.right - 12.f, ly + 18.f), col);
             ly += 19.f;
         }
-    } else if (tab == 2) {
-        // DEBUG: All 20 Debug / Localization / Calibration Tasks
-        std::vector<const TaskSchema*> dbg;
-        for (const auto& t : store_.tasks()) {
-            if (t.workspace_id == "05_DEVELOPER")
-                dbg.push_back(&t);
-        }
-        float y = body.top - scroll_y_;
-        for (std::size_t i = 0; i < dbg.size(); ++i) {
-            const TaskSchema* ts = dbg[i];
-            D2D1_RECT_F cr = D2D1::RectF(body.left, y, body.right, y + 64.f);
-            if (cr.bottom >= body.top && cr.top <= body.bottom) {
-                br->SetColor(pal_.panel); rt->FillRectangle(cr, br);
-                br->SetColor(pal_.border); rt->DrawRectangle(cr, br, 1.f);
-                wchar_t nb[16]{}; std::swprintf(nb, 16, L"%02zu", i + 1);
-                float tw = d2d_.draw_ink_tag(rt, br, cr.left + 14.f, cr.top + 10.f, nb, pal_);
-                d2d_.draw_text(rt, br, utf8_to_wide(store_.tr(ts->name) + "  ·  " + ts->class_name), d2d_.fmt_body_bold(),
-                               D2D1::RectF(cr.left + 24.f + tw, cr.top + 8.f, cr.right - 210.f, cr.top + 30.f), pal_.text);
-                d2d_.draw_text(rt, br, utf8_to_wide(ts->description), d2d_.fmt_caption(),
-                               D2D1::RectF(cr.left + 24.f + tw, cr.top + 32.f, cr.right - 210.f, cr.bottom - 8.f), pal_.muted);
+    } else if (tab == 1) {
+        // DIAGNOSIS: Runtime Health + One-Click UID-Masked SHA-256 Diagnosis Bundle Exporter
+        D2D1_RECT_F card = D2D1::RectF(body.left, body.top, body.right, body.top + 250.f);
+        br->SetColor(pal_.panel); rt->FillRectangle(card, br);
+        br->SetColor(pal_.border); rt->DrawRectangle(card, br, 1.f);
+        d2d_.draw_panel_tab(rt, br, card, pal_);
 
-                D2D1_RECT_F cfg_r = D2D1::RectF(cr.right - 186.f, cr.top + 17.f, cr.right - 102.f, cr.bottom - 17.f);
-                D2D1_RECT_F run_r = D2D1::RectF(cr.right - 94.f, cr.top + 17.f, cr.right - 14.f, cr.bottom - 17.f);
-                std::string cls = ts->class_name;
-                d2d_.draw_action_button(rt, br, cfg_r, L"参数", pal_, button_wipe("dbg_c_" + cls), false, true, false, d2d_.fmt_caption());
-                d2d_.draw_action_button(rt, br, run_r, L"▶ 单测", pal_, button_wipe("dbg_r_" + cls), false, false, false, d2d_.fmt_caption());
-                zones_.push_back({"dbg_c_" + cls, cfg_r, true, [this, cls]() { open_task_drawer(cls); }, {}});
-                zones_.push_back({"dbg_r_" + cls, run_r, true, [this, cls]() { engine_.start_task(cls); }, {}});
+        d2d_.draw_text(rt, br, L"RUNTIME & INFERENCE DIAGNOSTICS · 运行状态与脱敏诊断包导出", d2d_.fmt_h2(),
+                       D2D1::RectF(card.left + 20.f, card.top + 16.f, card.right - 20.f, card.top + 42.f), pal_.text);
+
+        wchar_t diag_txt[512]{};
+        std::swprintf(diag_txt, 512,
+                      L"okef.pak 内存映射状态: OPEN (%zu KB, %u 项资产, CRC32 校验就绪)\n"
+                      L"任务架构加载: %zu 项用户业务任务 + %zu 组全局配置\n"
+                      L"模板与网格: %zu 项固实无损用户任务模板 + %zu 张按需导航网格 (.efgrid)\n"
+                      L"神经网络引擎: Zero-DLL AVX2 Q4/Q8 (.oknn) · OCR=%ls · YOLOv8=%ls",
+                      pak_.file_size() / 1024, pak_.entry_count(),
+                      store_.tasks().size(), store_.global_configs().size(),
+                      engine_.templates().names().size(), engine_.nav().available_maps().size(),
+                      engine_.ocr().is_loaded() ? L"已驻留" : L"按需懒加载(0MB 空闲占用)",
+                      engine_.yolo().is_loaded() ? L"已驻留" : L"按需懒加载(0MB 空闲占用)");
+        d2d_.draw_text(rt, br, diag_txt, d2d_.fmt_mono(),
+                       D2D1::RectF(card.left + 20.f, card.top + 52.f, card.right - 20.f, card.top + 178.f), pal_.muted,
+                       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+        D2D1_RECT_F exp_r = D2D1::RectF(card.left + 20.f, card.top + 194.f, card.left + 240.f, card.top + 230.f);
+        d2d_.draw_action_button(rt, br, exp_r, L"生成脱敏诊断包 (SHA-256)", pal_, button_wipe("diag_export"), true, false);
+        zones_.push_back({"diag_export", exp_r, true, [this]() {
+            std::filesystem::path out_dir;
+            std::string err;
+            FrameBuffer fb = engine_.latest_captured_frame();
+            if (Win32Device::export_diagnostics_bundle(store_.config_dir().parent_path(), store_,
+                                                       fb.empty() ? nullptr : &fb,
+                                                       engine_.latest_detected_boxes_json(), out_dir, &err)) {
+                toast_banner_ = "诊断包已导出: " + wide_to_utf8(out_dir.filename().wstring());
+            } else {
+                toast_banner_ = "诊断导出失败: " + err;
             }
-            y += 70.0f;
-        }
-        max_scroll_y_ = std::max(0.0f, (y + scroll_y_ - body.top) - (body.bottom - body.top));
-    } else if (tab == 3) {
-        // CODE: Interactive Expression & Engine Benchmark Runner
-        static constexpr const char* kPresets[] = {"status", "templates", "maps", "yolo", "ocr", "help"};
-        float px = body.left;
-        for (int i = 0; i < 6; ++i) {
-            D2D1_RECT_F pr = D2D1::RectF(px, body.top, px + 98.f, body.top + 30.f);
-            std::string zid = std::string("expr_p_") + kPresets[i];
-            d2d_.draw_action_button(rt, br, pr, utf8_to_wide(kPresets[i]), pal_, button_wipe(zid), false, true, false, d2d_.fmt_code());
-            std::string cmd = kPresets[i];
-            zones_.push_back({zid, pr, true, [this, cmd]() {
-                code_expr_input_ = cmd;
-                code_expr_output_ = engine_.eval_debug_expression(cmd);
-                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-            }, {}});
-            px += 106.f;
-        }
-
-        D2D1_RECT_F in_r = D2D1::RectF(body.left, body.top + 40.f, body.right - 120.f, body.top + 74.f);
-        D2D1_RECT_F go_r = D2D1::RectF(body.right - 110.f, body.top + 40.f, body.right, body.top + 74.f);
-        br->SetColor(pal_.input); rt->FillRectangle(in_r, br);
-        br->SetColor(pal_.border); rt->DrawRectangle(in_r, br, 1.f);
-        d2d_.draw_text(rt, br, L"> " + utf8_to_wide(code_expr_input_), d2d_.fmt_code(),
-                       D2D1::RectF(in_r.left + 10.f, in_r.top, in_r.right - 10.f, in_r.bottom), pal_.text);
-        zones_.push_back({"expr_in", in_r, false, [this]() {
-            std::string edited;
-            if (prompt_inline_text_modal(L"输入调试表达式", code_expr_input_, false, edited)) {
-                code_expr_input_ = edited;
-                code_expr_output_ = engine_.eval_debug_expression(edited);
-                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-        }, {}});
-
-        d2d_.draw_action_button(rt, br, go_r, L"▶ 执行", pal_, button_wipe("expr_go"), true, false);
-        zones_.push_back({"expr_go", go_r, true, [this]() {
-            code_expr_output_ = engine_.eval_debug_expression(code_expr_input_);
+            toast_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(4);
             if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         }, {}});
-
-        D2D1_RECT_F out_r = D2D1::RectF(body.left, body.top + 86.f, body.right, body.bottom);
-        br->SetColor(pal_.panel); rt->FillRectangle(out_r, br);
-        br->SetColor(pal_.border); rt->DrawRectangle(out_r, br, 1.f);
-        if (code_expr_output_.empty())
-            code_expr_output_ = engine_.eval_debug_expression("status");
-        d2d_.draw_text(rt, br, utf8_to_wide(code_expr_output_), d2d_.fmt_mono(),
-                       D2D1::RectF(out_r.left + 16.f, out_r.top + 14.f, out_r.right - 16.f, out_r.bottom - 14.f),
-                       pal_.text, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     } else {
-        // TOOLS: Memory trim / Model unload / Overlay toggle
+        // CACHE: Memory trim / Model unload / Overlay toggle / Pak CRC32 check
         D2D1_RECT_F card = D2D1::RectF(body.left, body.top, body.right, body.top + 180.f);
         br->SetColor(pal_.panel); rt->FillRectangle(card, br);
         br->SetColor(pal_.border); rt->DrawRectangle(card, br, 1.f);
         d2d_.draw_panel_tab(rt, br, card, pal_);
-        d2d_.draw_text(rt, br, L"ENGINE MEMORY & OVERLAY TOOLS · 推理权重显存/内存即时释放与局内覆盖层", d2d_.fmt_h2(),
+        d2d_.draw_text(rt, br, L"ENGINE MEMORY & OVERLAY · 推理缓存释放与局内战术覆盖层", d2d_.fmt_h2(),
                        D2D1::RectF(card.left + 18.f, card.top + 16.f, card.right - 18.f, card.top + 44.f), pal_.text);
 
         D2D1_RECT_F b1 = D2D1::RectF(card.left + 18.f, card.top + 64.f, card.left + 218.f, card.top + 100.f);
         D2D1_RECT_F b2 = D2D1::RectF(card.left + 230.f, card.top + 64.f, card.left + 440.f, card.top + 100.f);
         D2D1_RECT_F b3 = D2D1::RectF(card.left + 452.f, card.top + 64.f, card.left + 662.f, card.top + 100.f);
-        d2d_.draw_action_button(rt, br, b1, L"立即卸载 OCR + YOLO 权重", pal_, button_wipe("tool_unload"), false, true);
+        d2d_.draw_action_button(rt, br, b1, L"立即释放 OCR + YOLO 缓存", pal_, button_wipe("tool_unload"), false, true);
         d2d_.draw_action_button(rt, br, b2, overlay_wnd_.is_enabled() ? L"关闭局内战术覆盖层" : L"开启局内战术覆盖层",
                                 pal_, button_wipe("tool_ov"), overlay_wnd_.is_enabled(), !overlay_wnd_.is_enabled());
-        d2d_.draw_action_button(rt, br, b3, L"校验 okef.pak 全部 CRC32", pal_, button_wipe("tool_crc"), false, true);
+        d2d_.draw_action_button(rt, br, b3, L"校验 okef.pak 完整性", pal_, button_wipe("tool_crc"), false, true);
 
         zones_.push_back({"tool_unload", b1, true, [this]() {
             engine_.ocr().unload();

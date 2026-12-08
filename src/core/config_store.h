@@ -13,15 +13,13 @@
 namespace okef {
 
 struct TaskSchema {
-    std::string module;
     std::string class_name;
     bool is_trigger{false};
     std::string name;
     std::string description;
     std::string group_name;
-    std::string group_icon;
-    std::string workspace_id;  // 02_DAILY, 03_OPERATIONS, 05_DEVELOPER
-    std::string tab_id;        // DIJIANG, COMBAT, REWARDS, OTHERS, WORLD, AUTO, DUNGEON, DEBUG
+    std::string workspace_id;  // 02_DAILY, 03_OPERATIONS
+    std::string tab_id;        // DIJIANG, COMBAT, REWARDS, OTHERS, WORLD, AUTO, DUNGEON
     std::string daily_section;
     std::string daily_group_title;
     std::string daily_enable_key;

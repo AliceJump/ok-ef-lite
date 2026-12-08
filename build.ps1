@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 
 $Py = "D:\items\project\github_project\ok-end-field-okscript3-skin\.venv\Scripts\python.exe"
 if ($PackAssets -or -not (Test-Path (Join-Path $DistDir "okef.pak"))) {
-    Write-Host "[1/4] Compiling hybrid Q4/Q8 lossless .oknn models & packing lossless okef.pak..." -ForegroundColor Cyan
+    Write-Host "[1/4] Compiling hybrid Q4/Q8 lossless .oknn models & packing pure-user okef.pak..." -ForegroundColor Cyan
     & $Py (Join-Path $Root "tools\compile_oknn.py")
     if ($LASTEXITCODE -ne 0) { throw "compile_oknn.py failed" }
     & $Py (Join-Path $Root "tools\pack_okef.py")
@@ -21,7 +21,7 @@ if ($PackAssets -or -not (Test-Path (Join-Path $DistDir "okef.pak"))) {
 }
 
 $VcVars    = "D:\env_all\BuildTools\vcvars-winsdk-x64.cmd"
-$CvtresExe = "D:\env_all\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\cvtres.exe"
+$CvtresExe = "D:\env_all\BuildTools\VC\Tools\MSVC\14.44.35207\\bin\Hostx64\x64\cvtres.exe"
 $ResFile   = Join-Path $BuildDir "okef.res"
 $ResObj    = Join-Path $BuildDir "okef_res.obj"
 
@@ -42,6 +42,10 @@ $SizeSources = @(
     "src\core\rotation_ast.cpp",
     "src\core\config_store.cpp",
     "src\platform\win32_device.cpp",
+    "src\runtime\task_context.cpp",
+    "src\runtime\batch1_tasks.cpp",
+    "src\runtime\combat_suite.cpp",
+    "src\runtime\world_nav_tasks.cpp",
     "src\runtime\task_engine.cpp",
     "src\ui\d2d_context.cpp",
     "src\ui\aux_windows.cpp",
@@ -50,8 +54,8 @@ $SizeSources = @(
 
 $CoreSources = $HotSources + $SizeSources
 
-$SysLibs   = "user32.lib gdi32.lib shell32.lib ole32.lib comdlg32.lib shlwapi.lib windowscodecs.lib d2d1.lib dwrite.lib dwmapi.lib winhttp.lib bcrypt.lib ws2_32.lib advapi32.lib"
-$BaseFlags = "/nologo /utf-8 /std:c++20 /EHsc /W4 /wd4100 /wd4324 /GF /Gy /Gw /GL /MT /arch:AVX2 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN"
+$SysLibs   = "user32.lib gdi32.lib shell32.lib ole32.lib comdlg32.lib shlwapi.lib windowscodecs.lib d3d11.lib d2d1.lib dwrite.lib dwmapi.lib winhttp.lib bcrypt.lib ws2_32.lib advapi32.lib"
+$BaseFlags = "/nologo /MP /utf-8 /std:c++20 /EHsc /GR- /W4 /wd4100 /wd4324 /GF /Gy /Gw /GL /MT /arch:AVX2 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN"
 $HotFlags  = "$BaseFlags /O2 /Oi"
 $SizeFlags = "$BaseFlags /O1"
 
@@ -64,7 +68,7 @@ $AllObjs = (@("main") + ($CoreSources | ForEach-Object { [System.IO.Path]::GetFi
     "`"$BuildDir\$_.obj`""
 }) -join " "
 
-Write-Host "[3/4] Compiling ok-ef-lite.exe (C++20 / Hybrid /O2+/O1 / AVX2 / LTCG / Static CRT / Zero-DLL)..." -ForegroundColor Cyan
+Write-Host "[3/4] Compiling ok-ef-lite.exe (C++20 / /GR- / Hybrid /O2+/O1 / AVX2 / LTCG / Static CRT / Zero-DLL)..." -ForegroundColor Cyan
 $CmdLine = "call `"$VcVars`" && cl.exe /c $HotFlags $HotArgs /Fo`"$BuildDir\\`" && cl.exe /c $SizeFlags $MainCpp $SizeArgs /Fo`"$BuildDir\\`" && link.exe /NOLOGO /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /SUBSYSTEM:WINDOWS /OUT:$OutExe $AllObjs `"$ResObj`" $SysLibs"
 & cmd.exe /d /c $CmdLine
 if ($LASTEXITCODE -ne 0) {
@@ -75,15 +79,17 @@ $ExeItem = Get-Item (Join-Path $DistDir "ok-ef-lite.exe")
 Write-Host ("  -> Built ok-ef-lite.exe: {0:N0} bytes ({1:N2} KB)" -f $ExeItem.Length, ($ExeItem.Length / 1KB)) -ForegroundColor Green
 
 if ($Test) {
-    Write-Host "[4/4] Building & running okef_lite_tests.exe + headless UI previews..." -ForegroundColor Cyan
+    Write-Host "[4/4] Building & running okef_lite_tests.exe + headless UI preview verification..." -ForegroundColor Cyan
     $TestCpp = "`"$Root\tests\test_suite.cpp`""
     $TestExe = "`"$BuildDir\okef_lite_tests.exe`""
-    $CoreObjs = ($CoreSources | ForEach-Object {
+    $MainWinCpp = "`"$Root\src\ui\main_window.cpp`""
+    $MainWinPrevObj = "`"$BuildDir\main_window_preview.obj`""
+    $CoreObjs = ($CoreSources | Where-Object { $_ -ne "src\ui\main_window.cpp" } | ForEach-Object {
         $stem = [System.IO.Path]::GetFileNameWithoutExtension($_)
         "`"$BuildDir\$stem.obj`""
     }) -join " "
 
-    $TestCmd = "call `"$VcVars`" && cl.exe $HotFlags $TestCpp $CoreObjs /Fo`"$BuildDir\test_suite.obj`" /Fe$TestExe /link /NOLOGO /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /SUBSYSTEM:CONSOLE $SysLibs"
+    $TestCmd = "call `"$VcVars`" && cl.exe /c $SizeFlags /DOKEF_ENABLE_PREVIEW $MainWinCpp /Fo$MainWinPrevObj && cl.exe $HotFlags /DOKEF_ENABLE_PREVIEW $TestCpp $CoreObjs $MainWinPrevObj /Fo`"$BuildDir\test_suite.obj`" /Fe$TestExe /link /NOLOGO /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /SUBSYSTEM:CONSOLE `"$ResObj`" $SysLibs"
     & cmd.exe /d /c $TestCmd
     if ($LASTEXITCODE -ne 0) {
         throw "MSVC compilation of okef_lite_tests.exe failed"
@@ -97,11 +103,5 @@ if ($Test) {
     & (Join-Path $DistDir "ok-ef-lite.exe") --self-test
     if ($LASTEXITCODE -ne 0) {
         throw "ok-ef-lite.exe --self-test failed"
-    }
-
-    $PreviewDir = Join-Path $BuildDir "previews"
-    & (Join-Path $DistDir "ok-ef-lite.exe") --render-preview $PreviewDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "ok-ef-lite.exe --render-preview failed"
     }
 }

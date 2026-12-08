@@ -15,7 +15,6 @@
 #include <filesystem>
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace {
 
@@ -42,12 +41,12 @@ int run_self_test(const std::filesystem::path& app_dir, okef::PakArchive& pak,
         std::fprintf(stderr, "[FAIL] okef.pak CRC32 verify failed: %s\n", err.c_str());
         return 2;
     }
-    if (store.tasks().size() < 50) {
-        std::fprintf(stderr, "[FAIL] Expected >= 50 tasks in manifest, got %zu\n", store.tasks().size());
+    if (store.tasks().size() < 34) {
+        std::fprintf(stderr, "[FAIL] Expected >= 34 user-facing tasks in manifest, got %zu\n", store.tasks().size());
         return 3;
     }
-    if (engine.templates().names().size() < 250) {
-        std::fprintf(stderr, "[FAIL] Expected >= 250 cropped templates, got %zu\n", engine.templates().names().size());
+    if (engine.templates().names().size() < 200) {
+        std::fprintf(stderr, "[FAIL] Expected >= 200 reachable templates, got %zu\n", engine.templates().names().size());
         return 4;
     }
 
@@ -58,7 +57,6 @@ int run_self_test(const std::filesystem::path& app_dir, okef::PakArchive& pak,
         std::fprintf(stderr, "[FAIL] YOLOv8 battle_end.oknn failed: %s\n", err.c_str());
         return 5;
     }
-    // Unload YOLO weights before loading OCR so only active sub-task models reside in memory
     engine.yolo().unload();
 
     auto ocr_res = engine.ocr().recognize_single_line(dummy.view().subview({20, 20, 240, 48}), &err);
@@ -78,8 +76,8 @@ int run_self_test(const std::filesystem::path& app_dir, okef::PakArchive& pak,
     std::printf("[PASS] OK-EF Lite Self-Test Passed!\n");
     std::printf("  App Dir       : %s\n", okef::wide_to_utf8(app_dir.wstring()).c_str());
     std::printf("  okef.pak      : %zu bytes (%u entries, 100%% CRC32 OK)\n", pak.file_size(), pak.entry_count());
-    std::printf("  Tasks         : %zu tasks, %zu global configs\n", store.tasks().size(), store.global_configs().size());
-    std::printf("  Templates     : %zu pre-cropped COCO templates\n", engine.templates().names().size());
+    std::printf("  Tasks         : %zu user-facing tasks, %zu global configs\n", store.tasks().size(), store.global_configs().size());
+    std::printf("  Templates     : %zu reachable COCO templates\n", engine.templates().names().size());
     std::printf("  Nav Grids     : %zu maps (sample A* expanded=%d)\n", maps.size(), nav_plan.expanded_nodes);
     std::printf("  Neural Engine : YOLOv8 Q4 + PP-OCR Q8 AVX2 OK (detections=%zu, ocr_len=%zu)\n",
                 yolo_res.size(), ocr_res.text.size());
@@ -99,7 +97,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     bool flag_self_test = false;
     bool flag_exit_after = false;
     std::string cli_task;
-    std::filesystem::path preview_dir;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -109,16 +106,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             flag_exit_after = true;
         } else if ((arg == L"-t" || arg == L"--task") && i + 1 < argc) {
             cli_task = okef::wide_to_utf8(argv[++i]);
-        } else if (arg == L"--render-preview" && i + 1 < argc) {
-            preview_dir = argv[++i];
         }
     }
     if (argv)
         LocalFree(argv);
 
-    const bool headless_mode = flag_self_test || !preview_dir.empty();
     HANDLE single_mutex = nullptr;
-    if (!headless_mode && cli_task.empty()) {
+    if (!flag_self_test && cli_task.empty()) {
         single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\AliceJump_OkEfLite_SingleInstance");
         if (single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             if (HWND existing = FindWindowW(L"OkEfEndfieldTacticalMainWnd", nullptr)) {
@@ -139,7 +133,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     okef::PakArchive pak;
     std::string err;
     if (!pak.open(pak_path.wstring(), &err)) {
-        if (headless_mode) {
+        if (flag_self_test) {
             attach_parent_console_if_cli();
             std::fprintf(stderr, "Failed to open okef.pak: %s\n", err.c_str());
         } else {
@@ -153,7 +147,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     okef::AppConfigStore store;
     if (!store.init(pak, app_dir / "configs", &err)) {
-        if (headless_mode) {
+        if (flag_self_test) {
             attach_parent_console_if_cli();
             std::fprintf(stderr, "Config init failed: %s\n", err.c_str());
         }
@@ -165,7 +159,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     okef::Win32Device device;
     okef::TaskEngine engine(pak, store, device);
     if (!engine.init(app_dir, &err)) {
-        if (headless_mode) {
+        if (flag_self_test) {
             attach_parent_console_if_cli();
             std::fprintf(stderr, "Engine init failed: %s\n", err.c_str());
         }
@@ -179,18 +173,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         int rc = run_self_test(app_dir, pak, store, engine);
         CoUninitialize();
         return rc;
-    }
-
-    if (!preview_dir.empty()) {
-        attach_parent_console_if_cli();
-        okef::ui::MainWindow wnd(pak, store, device, engine);
-        bool ok = wnd.render_headless_previews(preview_dir);
-        std::printf(ok ? "[PASS] Rendered 5 Endfield Tactical UI previews to %s\n"
-                       : "[FAIL] Failed to render previews\n",
-                    okef::wide_to_utf8(preview_dir.wstring()).c_str());
-        std::fflush(stdout);
-        CoUninitialize();
-        return ok ? 0 : 1;
     }
 
     if (!cli_task.empty() && flag_exit_after) {

@@ -4,6 +4,10 @@
 #include "../src/core/rotation_ast.h"
 #include "../src/infer/ai_perception.h"
 #include "../src/runtime/task_engine.h"
+#include "../src/runtime/batch1_tasks.h"
+#include "../src/runtime/combat_suite.h"
+#include "../src/runtime/world_nav_tasks.h"
+#include "../src/ui/main_window.h"
 #include "../src/vision/vision_avx2.h"
 
 #ifndef NOMINMAX
@@ -11,6 +15,7 @@
 #endif
 #include <windows.h>
 #include <objbase.h>
+#include <dwmapi.h>
 
 #include <chrono>
 #include <cmath>
@@ -19,6 +24,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <unordered_set>
 
 namespace {
 
@@ -56,29 +62,43 @@ int main() {
     const auto dist_dir = find_dist_dir();
     const auto temp_cfg = std::filesystem::temp_directory_path() / "okef_lite_unit_test_cfgs";
     std::error_code ec;
+
     std::filesystem::remove_all(temp_cfg, ec);
 
-    std::printf("=== OK-EF Lite Native C++20 Test & Benchmark Suite ===\n");
+    std::printf("=== OK-EF Lite v0.3.0 Pure-User Native C++20 Test & Benchmark Suite ===\n");
 
-    // 1. PakArchive mmap & CRC32 test
+    // 1. PakArchive mmap, CRC32 & Zero-Reference Asset Pruning Audit
     okef::PakArchive pak;
     std::string err;
     auto t0 = std::chrono::steady_clock::now();
     EXPECT_TRUE(pak.open((dist_dir / "okef.pak").wstring(), &err));
     auto open_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-    EXPECT_TRUE(pak.entry_count() >= 340);
+    EXPECT_TRUE(pak.entry_count() == 267);
     EXPECT_TRUE(pak.verify_all(&err));
     EXPECT_TRUE(pak.find("fonts/Saira.ttf").valid());
     EXPECT_TRUE(pak.find("icons/icon.png").valid());
     EXPECT_TRUE(pak.find("manifest.json").valid());
-    std::printf("[1/6] PakArchive mmap open: %lld us (%u entries, %zu KB, CRC32 100%% OK)\n",
+    EXPECT_TRUE(pak.find("data/damage_baseline.json").valid());
+    EXPECT_TRUE(pak.find("data/item_map_summary.json").valid());
+    // Verify dead unreferenced assets are 100% pruned from okef.pak
+    EXPECT_TRUE(!pak.find("html/test_email.html").valid());
+    EXPECT_TRUE(!pak.find("nav/dataset.json").valid());
+    EXPECT_TRUE(!pak.find("data/character_builds.json").valid());
+    EXPECT_TRUE(!pak.find("vision/dead_marker.png").valid());
+    EXPECT_TRUE(pak.list_paths("ui/icons/").empty());
+    std::printf("[1/10] PakArchive mmap open: %lld us (%u entries, %zu KB, CRC32 & Layer-1 prune OK)\n",
                 static_cast<long long>(open_us), pak.entry_count(), pak.file_size() / 1024);
 
-    // 2. AppConfigStore, Multi-Account overrides, Adaptive NavProfile & ParamPreviewModel
+    // 2. AppConfigStore, Pure User-Facing Scope, Multi-Account & ParamPreviewModel
     okef::AppConfigStore store;
     EXPECT_TRUE(store.init(pak, temp_cfg, &err));
-    EXPECT_TRUE(store.tasks().size() >= 55);
+    EXPECT_TRUE(store.tasks().size() == 35);
     EXPECT_TRUE(store.global_configs().size() >= 6);
+    EXPECT_TRUE(store.find_task("TemplateMonitorTask") == nullptr);
+    EXPECT_TRUE(store.find_task("RealtimeYoloScanTask") == nullptr);
+    for (const auto& ts : store.tasks()) {
+        EXPECT_TRUE(ts.workspace_id != "05_DEVELOPER");
+    }
 
     auto p1k = store.nav_profile_for_width(1920);
     auto p2k = store.nav_profile_for_width(2560);
@@ -103,7 +123,7 @@ int main() {
 
     auto preview = store.build_task_param_preview("DailyTask");
     EXPECT_TRUE(!preview.empty());
-    std::printf("[2/6] AppConfigStore: %zu tasks, %zu global configs, multi-account & ParamPreview OK\n",
+    std::printf("[2/10] AppConfigStore: %zu pure user-facing tasks (0 debug tasks), %zu global configs OK\n",
                 store.tasks().size(), store.global_configs().size());
 
     // 3. RotationAst normalization & live probe evaluation
@@ -118,17 +138,28 @@ int main() {
     okef::JsonVal clean_ast = okef::RotationAst::normalize(raw_ast, &warns);
     EXPECT_TRUE(clean_ast.size() == 4 && warns.size() == 1);
 
-    // Test _SKILL_EPS = 0.005 jitter tolerance (1.497 satisfies skill>=1.5!)
     okef::FixedCondProbe probe{{true, true, false, false}, true, 1.497};
     auto acts = okef::RotationAst::eval_actions(clean_ast, probe);
     EXPECT_TRUE(acts.size() == 4 && acts[0] == "1" && acts[1] == "e" && acts[2] == "ult_1" && acts[3] == "2");
-    std::printf("[3/6] RotationAst: AST normalization, enabled=false skip, & 0.005 skill tolerance OK\n");
+    std::printf("[3/10] RotationAst: AST normalization, enabled=false skip, & 0.005 skill tolerance OK\n");
 
-    // 4. Vision AVX2 ZNCC + 2-Stage Rotated Arrow Heading Test
+    // 4. Vision AVX2 ZNCC + Dynamic Template Family Preservation + Rotated Arrow Heading Test
     okef::TemplateBank tpl_bank;
     EXPECT_TRUE(tpl_bank.init(pak));
-    EXPECT_TRUE(tpl_bank.names().size() == 297);
+    EXPECT_TRUE(tpl_bank.names().size() == 245);
+    // Verify all dynamic template families survived pruning while debug/orphan templates were stripped
+    EXPECT_TRUE(tpl_bank.meta("battle_icon_akekuri") != nullptr);
+    EXPECT_TRUE(tpl_bank.meta("contact_akekuri") != nullptr);
+    EXPECT_TRUE(tpl_bank.meta("clue_1_icon") != nullptr);
+    EXPECT_TRUE(tpl_bank.meta("minerals_icon") != nullptr);
+    EXPECT_TRUE(tpl_bank.meta("wuling_7_98w_dark_4k") != nullptr);
+    EXPECT_TRUE(tpl_bank.meta("b") == nullptr);
+    EXPECT_TRUE(tpl_bank.meta("b_2k") == nullptr);
+    EXPECT_TRUE(tpl_bank.meta("b_4k") == nullptr);
+    EXPECT_TRUE(tpl_bank.meta("essence_ui_marker") == nullptr);
+    EXPECT_TRUE(tpl_bank.meta("ult_1") == nullptr);
 
+    const auto* first_meta = tpl_bank.meta(tpl_bank.names().front());
     const auto* first_tpl = tpl_bank.get_image(tpl_bank.names().front());
     EXPECT_TRUE(first_tpl && !first_tpl->empty());
     okef::FrameBuffer canvas;
@@ -150,8 +181,8 @@ int main() {
     EXPECT_TRUE(arrow && !arrow->empty());
     auto heading = okef::detect_arrow_heading(arrow->view(), arrow->view(), 0.60);
     EXPECT_TRUE(heading.valid && (heading.angle_deg <= 2.0 || heading.angle_deg >= 358.0));
-    std::printf("[4/6] Vision AVX2: 297 templates, ZNCC exact hit in %lld us (score=%.4f), arrow angle=%.1f deg\n",
-                static_cast<long long>(zncc_us), mhit.score, heading.angle_deg);
+    std::printf("[4/10] Vision AVX2: %zu reachable templates (52 orphans pruned), ZNCC=%lld us (score=%.4f)\n",
+                tpl_bank.names().size(), static_cast<long long>(zncc_us), mhit.score);
 
     // 5. GridNavPlanner A* + Zipline shortcut test
     okef::GridNavPlanner nav;
@@ -159,10 +190,10 @@ int main() {
     EXPECT_TRUE(nav.available_maps().size() >= 8);
     auto plan = nav.plan_path("map01_4", 181.0, 5.0, 1162.0, 253.0, store.get_global_config("Nav Config"));
     EXPECT_TRUE(plan.ok && plan.waypoints.size() >= 2);
-    std::printf("[5/6] GridNavPlanner: %zu maps unpacked, A* expanded=%d, waypoints=%zu\n",
+    std::printf("[5/10] GridNavPlanner: %zu maps unpacked, A* expanded=%d, waypoints=%zu\n",
                 nav.available_maps().size(), plan.expanded_nodes, plan.waypoints.size());
 
-    // 6. Zero-DLL Neural Engine: YOLOv8 battle_end.oknn & PP-OCR det.oknn + rec.oknn
+    // 6. Zero-DLL Neural Engine (pruned opcodes/storages): YOLOv8 battle_end.oknn & PP-OCR det.oknn + rec.oknn
     okef::YoloDetector yolo;
     yolo.configure(dist_dir / "models");
     auto ty0 = std::chrono::steady_clock::now();
@@ -172,7 +203,6 @@ int main() {
     EXPECT_TRUE(err.empty());
     (void)yolo_hits;
 
-    // Render crisp text onto a GDI bitmap ("终末地123") and verify real PP-OCR recognition!
     okef::FrameBuffer ocr_fb;
     {
         const int ow = 320, oh = 64;
@@ -217,9 +247,252 @@ int main() {
     std::string recognized = ocr_lines.empty() ? "" : ocr_lines.front().text;
     EXPECT_TRUE(recognized.find("123") != std::string::npos || recognized.find("终末") != std::string::npos);
 
-    std::printf("[6/6] OknnEngine AVX2 Q8: YOLOv8 640x640=%lld ms | PP-OCR det+rec=%lld ms (read=\"%s\", conf=%.3f)\n",
+    std::printf("[6/10] OknnEngine AVX2 Slim: YOLOv8 640x640=%lld ms | PP-OCR det+rec=%lld ms (read=\"%s\", conf=%.3f)\n",
                 static_cast<long long>(yolo_ms), static_cast<long long>(ocr_ms),
                 recognized.c_str(), ocr_lines.empty() ? 0.0 : ocr_lines.front().confidence);
+
+    // 7. Batch-1 Runtime Base: AutoPickRules, ZhEnData, TaskContext helpers, Multi-peak find_all & Live WGC probe
+    EXPECT_TRUE(okef::AutoPickRules::should_skip_pick("协议核心", true));
+    EXPECT_TRUE(okef::AutoPickRules::should_skip_pick("激活箱子", false));
+    EXPECT_TRUE(okef::AutoPickRules::should_skip_pick("采集 芽针", true));
+    EXPECT_TRUE(!okef::AutoPickRules::should_skip_pick("采集 芽针", false));
+    EXPECT_TRUE(!okef::AutoPickRules::should_skip_pick("荆刺芽针", true));
+    EXPECT_TRUE(okef::AutoPickRules::is_whitelisted("蓝铁矿"));
+    EXPECT_TRUE(okef::AutoPickRules::is_whitelisted("萤壳虫"));
+
+    EXPECT_TRUE(okef::ZhEnData::translate_item_en("蓝铁矿") == "bluesteel_ore");
+    EXPECT_TRUE(okef::ZhEnData::translate_item_en("低容武陵电池") == "low_capacity_wuling_battery");
+    EXPECT_TRUE(okef::ZhEnData::warehouse_category_en("矿物") == "minerals");
+
+    int tk_cur = 0, tk_max = 0;
+    EXPECT_TRUE(okef::TaskContext::parse_ticket_pair("2.5k/5000", tk_cur, tk_max) && tk_cur == 2500 && tk_max == 5000);
+    EXPECT_TRUE(okef::TaskContext::parse_ticket_pair("1,280 / 3000", tk_cur, tk_max) && tk_cur == 1280 && tk_max == 3000);
+    EXPECT_TRUE(okef::TaskContext::calc_demo_draw_level(245, 1920) == 0);
+    EXPECT_TRUE(okef::TaskContext::calc_demo_draw_level(1500, 1920) == 10);
+
+    EXPECT_TRUE(okef::TaskContext::edit_distance_utf8("冬虫夏笋货组", "冬虫夏笋货組", 1) == 1);
+    EXPECT_TRUE(!okef::TaskContext::edit_distance_utf8("冬虫夏笋货组", "武陵冻梨货组", 1).has_value());
+    {
+        okef::FrameBuffer hsv_in;
+        hsv_in.allocate(16, 16, 0xFF101010u);
+        hsv_in.pixels[0] = 0xFFFFD820u;
+        auto gold_iso = okef::TaskContext::apply_hsv_isolator(hsv_in.view(), "GOLD_TEXT", false);
+        EXPECT_TRUE((gold_iso.pixels[0] & 0x00FFFFFFu) != 0 && (gold_iso.pixels[1] & 0x00FFFFFFu) == 0);
+    }
+
+    okef::JsonVal hk_custom = okef::JsonVal::object();
+    hk_custom.set("Backpack Key", okef::JsonVal("Tab"));
+    EXPECT_TRUE(okef::TaskContext::resolve_hotkey(hk_custom, "b") == "tab");
+    EXPECT_TRUE(okef::TaskContext::resolve_hotkey(hk_custom, "k") == "k");
+
+    EXPECT_TRUE(okef::TaskContext::select_resolution_feature(tpl_bank, "esc", 1920) == "esc");
+    auto res_4k = okef::TaskContext::select_resolution_feature(tpl_bank, "esc", 3840);
+    EXPECT_TRUE(!res_4k.empty() && tpl_bank.meta(res_4k) != nullptr);
+
+    {
+        okef::FrameBuffer multi_fb;
+        multi_fb.allocate(first_meta ? first_meta->ref_w : 1920, 360, 0xFF222426u);
+        const int px_coords[2][2] = {{60, 70}, {320, 180}};
+        for (const auto& pt : px_coords) {
+            for (int y = 0; y < first_tpl->height && (pt[1] + y) < multi_fb.height; ++y) {
+                for (int x = 0; x < first_tpl->width && (pt[0] + x) < multi_fb.width; ++x) {
+                    std::uint32_t px = first_tpl->pixels[static_cast<std::size_t>(y) * first_tpl->width + x];
+                    if (((px >> 24) & 0xFFu) >= 128u)
+                        multi_fb.pixels[static_cast<std::size_t>(pt[1] + y) * multi_fb.width + (pt[0] + x)] = px;
+                }
+            }
+        }
+        auto all_hits = tpl_bank.find_all(multi_fb.view(), tpl_bank.names().front(), {}, 0.88, 6);
+        EXPECT_TRUE(all_hits.size() == 2);
+
+        for (int y = 10; y < 30; ++y)
+            for (int x = 10; x < 30; ++x)
+                multi_fb.pixels[static_cast<std::size_t>(y) * multi_fb.width + x] = 0xFFFFE020u;
+        double ypct = okef::calculate_color_percentage(multi_fb.view(), {10, 10, 20, 20}, 220, 255, 200, 255, 0, 90);
+        EXPECT_TRUE(ypct > 0.99);
+    }
+
+    // Live Win32 Window WGC D3D11 Capture verification
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+            if (msg == WM_PAINT) {
+                PAINTSTRUCT ps{};
+                HDC hdc = BeginPaint(hw, &ps);
+                HBRUSH br = CreateSolidBrush(RGB(32, 210, 88));
+                FillRect(hdc, &ps.rcPaint, br);
+                DeleteObject(br);
+                EndPaint(hw, &ps);
+                return 0;
+            }
+            return DefWindowProcW(hw, msg, wp, lp);
+        };
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"OkEfWgcProbeWnd";
+        RegisterClassW(&wc);
+        RECT wr{0, 0, 240, 136};
+        AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+        HWND probe_hwnd = CreateWindowExW(0, wc.lpszClassName, L"WgcProbe",
+                                          WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60, 60,
+                                          wr.right - wr.left, wr.bottom - wr.top,
+                                          nullptr, nullptr, wc.hInstance, nullptr);
+        BOOL no_anim = TRUE;
+        DwmSetWindowAttribute(probe_hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_anim, sizeof(no_anim));
+        ShowWindow(probe_hwnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(probe_hwnd);
+        MSG m{};
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(40);
+
+        okef::Win32Device wdev;
+        okef::FrameBuffer wgc_fb;
+        std::string wgc_err;
+        RECT crc{}; GetClientRect(probe_hwnd, &crc);
+        const int cw = crc.right - crc.left, ch = crc.bottom - crc.top;
+        bool wgc_ok = wdev.capture_wgc_window(probe_hwnd, cw, ch, wgc_fb, &wgc_err);
+        wdev.release_wgc();
+        DestroyWindow(probe_hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        if (wgc_ok) {
+            double green_pct = okef::calculate_color_percentage(wgc_fb.view(), {20, 20, 180, 90}, 10, 80, 170, 250, 40, 130);
+            EXPECT_TRUE(wgc_fb.width == cw && wgc_fb.height == ch && green_pct > 0.95);
+            std::printf("[7/10] Batch-1 Base & WGC D3D11 Capture: LIVE WGC OK (240x136 green_pct=%.2f)\n", green_pct);
+        } else {
+            std::printf("[7/10] Batch-1 Base & WGC D3D11 Capture: Helpers OK (WGC skipped: %s)\n", wgc_err.c_str());
+        }
+    }
+
+    // 8. CombatSuite, LoginFlow, 4K SP Bar, Damage Auto-Rotation & BaiQuArena detectors
+    {
+        std::vector<okef::OcrBoxLine> login_ocr = {
+            {"138", 0.96, {720, 420, 46, 26}},
+            {"8000", 0.96, {830, 421, 62, 25}},
+            {"最近", 0.95, {725, 452, 48, 22}},
+            {"138", 0.96, {720, 520, 46, 26}},
+            {"8000", 0.96, {830, 520, 62, 26}},
+        };
+        auto row_other = okef::LoginFlow::match_masked_phone_row("13822228000", "13811118000", login_ocr, 1080);
+        EXPECT_TRUE(row_other.has_value() && row_other->y == 520);
+        auto row_same = okef::LoginFlow::match_masked_phone_row("13811118000", "13811118000", login_ocr, 1080);
+        EXPECT_TRUE(row_same.has_value() && row_same->y == 420);
+
+        okef::FrameBuffer sp_fb;
+        sp_fb.allocate(1920, 1080, 0xFF181A1Cu);
+        EXPECT_TRUE(std::abs(okef::CombatRuntime::compute_sp_bar_progress_4k(sp_fb.view())) < 1e-6);
+        for (int y = static_cast<int>(1080 * 0.876); y < static_cast<int>(1080 * 0.885); ++y) {
+            for (int x = static_cast<int>(1920 * 0.412); x < static_cast<int>(1920 * 0.465); ++x)
+                sp_fb.pixels[static_cast<std::size_t>(y) * 1920 + x] = 0xFFFFD428u;
+            for (int x = static_cast<int>(1920 * 0.473); x < static_cast<int>(1920 * 0.4995); ++x)
+                sp_fb.pixels[static_cast<std::size_t>(y) * 1920 + x] = 0xFFFFD428u;
+        }
+        double sp_val = okef::CombatRuntime::compute_sp_bar_progress_4k(sp_fb.view());
+        EXPECT_TRUE(sp_val >= 1.42 && sp_val <= 1.58);
+
+        std::array<std::string, 4> team = {"秋栗", "莱万汀", "陈千语", "管理员"};
+        auto dmg_rot = okef::CombatRuntime::generate_damage_rotation(pak, team);
+        EXPECT_TRUE(dmg_rot.size() == 4);
+        auto auto_rot = okef::CombatRuntime::generate_auto_rotation(pak, team, true, 2);
+        EXPECT_TRUE(!auto_rot.empty() && auto_rot.front() == "3");
+
+        EXPECT_TRUE(okef::CombatRuntime::select_dated_sequence_index("2026-12-01", "2026-12-07", 4) == (6 % 4));
+        EXPECT_TRUE(okef::CombatRuntime::calc_potion_use_count(true, 12, 3) == 3);
+        EXPECT_TRUE(okef::CombatRuntime::calc_potion_use_count(false, 3, 2) == 2);
+
+        okef::FrameBuffer arena_fb;
+        arena_fb.allocate(1920, 1080, 0xFF203038u);
+        EXPECT_TRUE(okef::CombatRuntime::count_arena_cards(arena_fb.view()) == 0);
+        EXPECT_TRUE(!okef::CombatRuntime::is_arena_over_ten(arena_fb.view()));
+        for (int c = 0; c < 2; ++c) {
+            auto hp = okef::box_ltrb(0.14 + c * 0.144, 0.25, 0.165 + c * 0.144, 0.29).to_pixels(1920, 1080);
+            for (int y = hp.y; y < hp.bottom(); ++y)
+                for (int x = hp.x; x < hp.right(); ++x)
+                    arena_fb.pixels[static_cast<std::size_t>(y) * 1920 + x] = 0xFFF2F2F2u;
+            auto dp = okef::box_ltrb(0.089 + c * 0.144, 0.238, 0.111 + c * 0.144, 0.276).to_pixels(1920, 1080);
+            for (int y = dp.y; y < dp.bottom(); ++y)
+                for (int x = dp.x; x < dp.right(); ++x)
+                    arena_fb.pixels[static_cast<std::size_t>(y) * 1920 + x] = 0xFF181818u;
+        }
+        auto red_bar = okef::box_ltrb(0.68, 0.80, 0.82, 0.825).to_pixels(1920, 1080);
+        for (int y = red_bar.y; y < red_bar.bottom(); ++y)
+            for (int x = red_bar.x; x < red_bar.right(); ++x)
+                arena_fb.pixels[static_cast<std::size_t>(y) * 1920 + x] = 0xFFE63030u;
+        EXPECT_TRUE(okef::CombatRuntime::count_arena_cards(arena_fb.view()) == 2);
+        EXPECT_TRUE(okef::CombatRuntime::is_arena_over_ten(arena_fb.view()));
+        std::printf("[8/10] CombatSuite & LoginFlow: Masked Phone 3+4, 4K SP=%.2f, DamageAutoRot & BaiQuArena OK\n", sp_val);
+    }
+
+    // 9. WorldNavTasks, 28 Observation Routes, Wuling Ticket Parser, ItemNavigator & 100% Pure-User Schema Audit
+    {
+        int tier = 0;
+        EXPECT_TRUE(okef::WorldNavTasks::parse_wuling_wan_ticket("7.31万", tier) && tier == 73100);
+        EXPECT_TRUE(okef::WorldNavTasks::parse_wuling_wan_ticket("15.89万", tier) && tier == 159000);
+        EXPECT_TRUE(okef::WorldNavTasks::parse_wuling_wan_ticket("16.3w", tier) && tier == 163000);
+        EXPECT_TRUE(okef::WorldNavTasks::wuling_ticket_template_for_tier(159000) == "wuling_15_9w");
+
+        EXPECT_TRUE(okef::WorldNavTasks::match_observation_key("「小池荷」") == "pool_lotus");
+        EXPECT_TRUE(okef::WorldNavTasks::match_observation_key("净水温控装罝") == "water_temperature_controller");
+        EXPECT_TRUE(okef::WorldNavTasks::match_observation_key("高耸的古树") == "ancient_tree");
+        EXPECT_TRUE(okef::WorldNavTasks::match_observation_key("Cloudrest Eco-Site") == "cloudrest_eco_site");
+        EXPECT_TRUE(okef::WorldNavTasks::match_observation_key("栖霞驻影") == "eternal_sunset");
+
+        static constexpr std::string_view kWulingGoods[] = {"冬虫夏笋货组", "岳研避瘴茶货组", "武陵冻梨货组"};
+        auto mg = okef::WorldNavTasks::match_outpost_exchange_good("岳研避瘴茶货組", kWulingGoods);
+        EXPECT_TRUE(mg.has_value() && *mg == "岳研避瘴茶货组");
+
+        EXPECT_TRUE(std::abs(okef::GridNavigationRunner::bearing_to_point_deg(0.0, 0.0, 10.0, 0.0) - 90.0) < 1e-6);
+        EXPECT_TRUE(std::abs(okef::GridNavigationRunner::shortest_yaw_delta_deg(350.0, 15.0) - 25.0) < 1e-6);
+        EXPECT_TRUE(okef::GridNavigationRunner::compass_index_8(0.0, 15.0) == 0);
+        EXPECT_TRUE(okef::GridNavigationRunner::compass_index_8(15.0, 15.0) == 1);
+        EXPECT_TRUE(okef::GridNavigationRunner::compass_index_8(-15.0, 0.0) == 6);
+
+        EXPECT_TRUE(okef::WorldNavTasks::make_item_point_hash("蓝铁矿", -123.4564, 10.2, 88.0) ==
+                    "蓝铁矿|-123.456|10.2|88.0");
+        auto lines = okef::WorldNavTasks::build_item_overlay_lines("蓝铁矿", 0.0, 25.0, 25.0, 4.2);
+        EXPECT_TRUE(lines.size() == 3 && lines[1].find("方位 北") != std::string::npos &&
+                    lines[2].find("上方 4.2") != std::string::npos);
+
+        static const std::unordered_set<std::string_view> kAllPortedUserSchemas = {
+            "DailyTask",
+            // Batch 1 (16)
+            "AutoPickTask", "AutoInteractionTask", "TestStartGame", "HomePointTask", "MailTask",
+            "CraftWeaponTask", "DailyRewardTask", "ActivityRewardTask", "BoatOrganizeTask", "BoatHarvestTask",
+            "CreditCollectTask", "CreditShopTask", "MatrixCleanTask", "MatrixCleanOnceTask",
+            "WarehouseTransferTask", "DemoDrawTask",
+            // Combat & Liaison Suite (10 pure user-facing)
+            "LiaisonGiftTask", "BattleTask", "DailyBattleTask", "WarEchoTask", "DailyWarEchoTask",
+            "YingTuoTask", "DailyYingTuoTask", "DemoBattleTask", "BaiQuArenaTask", "AutoCombatTask",
+            // World, Economy, Photo & 3D Navigation Suite (8 pure user-facing)
+            "RegionalBuildTask", "DeliverySendTask", "TakeDeliveryTask", "FarmRelatedTask",
+            "EnvironmentMonitoringPhotoTask", "DeliveryTask", "DailyDeliveryTask", "ItemNavigatorTask",
+        };
+        int missing_user_tasks = 0;
+        for (const auto& ts : store.tasks()) {
+            if (kAllPortedUserSchemas.find(ts.class_name) == kAllPortedUserSchemas.end()) {
+                ++missing_user_tasks;
+                std::fprintf(stderr, "  [UNEXPECTED/UNPORTED TASK] %s (%s)\n", ts.class_name.c_str(), ts.name.c_str());
+            }
+        }
+        EXPECT_TRUE(store.tasks().size() == 35 && missing_user_tasks == 0);
+        std::printf("[9/10] Pure-User Schema Audit: 35/35 user-facing tasks active, 21 debug tasks stripped\n");
+    }
+
+#ifdef OKEF_ENABLE_PREVIEW
+    // 10. Headless Direct2D UI Workspace Preview Verification (compiled ONLY into test binary, stripped from release exe)
+    {
+        okef::Win32Device ui_dev;
+        okef::TaskEngine ui_eng(pak, store, ui_dev);
+        EXPECT_TRUE(ui_eng.init(temp_cfg, &err));
+        okef::ui::MainWindow ui_wnd(pak, store, ui_dev, ui_eng);
+        auto prev_dir = dist_dir.parent_path() / "build" / "previews";
+        bool prev_ok = ui_wnd.render_headless_previews(prev_dir);
+        EXPECT_TRUE(prev_ok);
+        std::printf("[10/10] Headless Direct2D Previews: 5 pure-user workspace PNGs rendered OK\n");
+    }
+#endif
 
     std::filesystem::remove_all(temp_cfg, ec);
     CoUninitialize();

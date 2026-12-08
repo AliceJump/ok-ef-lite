@@ -120,13 +120,11 @@ bool AppConfigStore::init(const PakArchive& pak, const std::filesystem::path& co
     tasks_.clear();
     for (const auto& tj : root.get("tasks").as_array()) {
         TaskSchema ts;
-        ts.module = tj.get("module").as_string();
         ts.class_name = tj.get("class_name").as_string();
         ts.is_trigger = tj.get("is_trigger").as_bool(false);
         ts.name = tj.get("name").as_string();
         ts.description = tj.get("description").as_string();
         ts.group_name = tj.get("group_name").as_string();
-        ts.group_icon = tj.get("group_icon").as_string();
         ts.workspace_id = tj.get("workspace_id").as_string();
         ts.tab_id = tj.get("tab_id").as_string();
         ts.daily_section = tj.get("daily_section").as_string();

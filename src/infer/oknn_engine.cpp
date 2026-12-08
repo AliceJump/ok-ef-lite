@@ -24,7 +24,6 @@ namespace okef {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'K', 'A', 'P', 'N', 'N', '0', '1'};
-constexpr char kMagicZ[8] = {'O', 'K', 'A', 'P', 'N', 'Z', '0', '1'};
 constexpr char kMagicL[8] = {'O', 'K', 'A', 'P', 'N', 'L', '0', '1'};
 
 enum DType : std::uint8_t { kF32 = 0, kI64 = 1 };
@@ -33,7 +32,6 @@ enum Storage : std::uint8_t {
     kStoreF16 = 1,
     kStoreQ8Row = 2,
     kStoreI64 = 3,
-    kStoreQ4Group = 4,   // group size 32
     kStoreQ4Group64 = 5  // group size 64
 };
 
@@ -65,7 +63,6 @@ enum Opcode : std::uint8_t {
     kOpUnsqueeze = 25,
     kOpSlice = 26,
     kOpShape = 27,
-    kOpBatchNorm = 28,
     kOpSplit = 29,
 };
 
@@ -159,66 +156,20 @@ inline void unpack_q4_32_avx2(const std::uint8_t* p16, __m256 sv, float* out) no
     _mm256_storeu_ps(out + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16_31, 8))), sv));
 }
 
-inline void unpack_q4_row_f32(const std::uint8_t* packed, const std::uint16_t* scales, int cols, int groupSize,
-                              float* dst, bool useAvx2) noexcept {
-    if (groupSize == 64) {
-        const int fullGroups = cols >> 6;
-        if (useAvx2) {
-            for (int g = 0; g < fullGroups; ++g) {
-                const __m256 sv = _mm256_set1_ps(fp16_to_fp32(scales[g]));
-                const std::uint8_t* p = packed + std::ptrdiff_t(g) * 32;
-                float* out = dst + std::ptrdiff_t(g) * 64;
-                unpack_q4_32_avx2(p, sv, out);
-                unpack_q4_32_avx2(p + 16, sv, out + 32);
-            }
-        } else {
-            for (int g = 0; g < fullGroups; ++g) {
-                const float s = fp16_to_fp32(scales[g]);
-                const std::uint8_t* p = packed + std::ptrdiff_t(g) * 32;
-                float* out = dst + std::ptrdiff_t(g) * 64;
-                for (int j = 0; j < 32; ++j) {
-                    const std::uint8_t byte = p[j];
-                    out[2 * j] = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * s;
-                    out[2 * j + 1] = static_cast<float>(static_cast<int>((byte >> 4) & 0x0Fu) - 8) * s;
-                }
-            }
-        }
-        const int remStart = fullGroups << 6;
-        if (remStart < cols) {
-            const float s = fp16_to_fp32(scales[fullGroups]);
-            const std::uint8_t* p = packed + std::ptrdiff_t(fullGroups) * 32;
-            for (int j = remStart; j < cols; ++j) {
-                const int idx = j - remStart;
-                const std::uint8_t byte = p[idx >> 1];
-                const int nib = (idx & 1) ? static_cast<int>((byte >> 4) & 0x0Fu) : static_cast<int>(byte & 0x0Fu);
-                dst[j] = static_cast<float>(nib - 8) * s;
-            }
-        }
-        return;
+inline void unpack_q4_row_f32(const std::uint8_t* packed, const std::uint16_t* scales, int cols,
+                              float* dst) noexcept {
+    const int fullGroups = cols >> 6;
+    for (int g = 0; g < fullGroups; ++g) {
+        const __m256 sv = _mm256_set1_ps(fp16_to_fp32(scales[g]));
+        const std::uint8_t* p = packed + std::ptrdiff_t(g) * 32;
+        float* out = dst + std::ptrdiff_t(g) * 64;
+        unpack_q4_32_avx2(p, sv, out);
+        unpack_q4_32_avx2(p + 16, sv, out + 32);
     }
-
-    const int fullGroups = cols >> 5;
-    if (useAvx2) {
-        for (int g = 0; g < fullGroups; ++g) {
-            const __m256 sv = _mm256_set1_ps(fp16_to_fp32(scales[g]));
-            unpack_q4_32_avx2(packed + std::ptrdiff_t(g) * 16, sv, dst + std::ptrdiff_t(g) * 32);
-        }
-    } else {
-        for (int g = 0; g < fullGroups; ++g) {
-            const float s = fp16_to_fp32(scales[g]);
-            const std::uint8_t* p = packed + std::ptrdiff_t(g) * 16;
-            float* out = dst + std::ptrdiff_t(g) * 32;
-            for (int j = 0; j < 16; ++j) {
-                const std::uint8_t byte = p[j];
-                out[2 * j] = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * s;
-                out[2 * j + 1] = static_cast<float>(static_cast<int>((byte >> 4) & 0x0Fu) - 8) * s;
-            }
-        }
-    }
-    const int remStart = fullGroups << 5;
+    const int remStart = fullGroups << 6;
     if (remStart < cols) {
         const float s = fp16_to_fp32(scales[fullGroups]);
-        const std::uint8_t* p = packed + std::ptrdiff_t(fullGroups) * 16;
+        const std::uint8_t* p = packed + std::ptrdiff_t(fullGroups) * 32;
         for (int j = remStart; j < cols; ++j) {
             const int idx = j - remStart;
             const std::uint8_t byte = p[idx >> 1];
@@ -331,79 +282,69 @@ void gemmRowQ8Range_avx2(int rows, int cols, int k, const float* a, const std::i
     }
 }
 
-void gemmRowQ4Range_avx2(int rows, int cols, int k, int groupsPerRow, int groupSize, const float* a,
+void gemmRowQ4Range_avx2(int rows, int cols, int k, int groupsPerRow, const float* a,
                          const std::uint8_t* q4B, const std::uint16_t* scalesF16, const float* bias, float* c,
-                         int colStart, int colEnd, bool useAvx2) {
+                         int colStart, int colEnd) {
     if (rows <= 0 || colStart >= colEnd)
         return;
     const std::size_t kSz = static_cast<std::size_t>(k);
-    const std::ptrdiff_t rowPackedBytes = std::ptrdiff_t(groupsPerRow) * (groupSize >> 1);
+    const std::ptrdiff_t rowPackedBytes = std::ptrdiff_t(groupsPerRow) * 32;
     g_tls.b0.resize(kSz);
+    g_tls.b1.resize(kSz);
+    g_tls.b2.resize(kSz);
+    g_tls.b3.resize(kSz);
     int n = colStart;
-    if (useAvx2) {
-        g_tls.b1.resize(kSz);
-        g_tls.b2.resize(kSz);
-        g_tls.b3.resize(kSz);
-        for (; n + 3 < colEnd; n += 4) {
-            unpack_q4_row_f32(q4B + std::ptrdiff_t(n) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n) * groupsPerRow,
-                              k, groupSize, g_tls.b0.data(), true);
-            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 1) * rowPackedBytes,
-                              scalesF16 + std::ptrdiff_t(n + 1) * groupsPerRow, k, groupSize, g_tls.b1.data(), true);
-            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 2) * rowPackedBytes,
-                              scalesF16 + std::ptrdiff_t(n + 2) * groupsPerRow, k, groupSize, g_tls.b2.data(), true);
-            unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 3) * rowPackedBytes,
-                              scalesF16 + std::ptrdiff_t(n + 3) * groupsPerRow, k, groupSize, g_tls.b3.data(), true);
-            const float bias0 = bias ? bias[n] : 0.f;
-            const float bias1 = bias ? bias[n + 1] : 0.f;
-            const float bias2 = bias ? bias[n + 2] : 0.f;
-            const float bias3 = bias ? bias[n + 3] : 0.f;
-            const float* b0 = g_tls.b0.data();
-            const float* b1 = g_tls.b1.data();
-            const float* b2 = g_tls.b2.data();
-            const float* b3 = g_tls.b3.data();
-            for (int m = 0; m < rows; ++m) {
-                const float* aRow = a + std::ptrdiff_t(m) * k;
-                float* cRow = c + std::ptrdiff_t(m) * cols;
-                __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-                __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
-                int i = 0;
-                for (; i + 7 < k; i += 8) {
-                    const __m256 va = _mm256_loadu_ps(aRow + i);
-                    acc0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b0 + i), acc0);
-                    acc1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b1 + i), acc1);
-                    acc2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b2 + i), acc2);
-                    acc3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b3 + i), acc3);
-                }
-                float d0 = hsum256(acc0), d1 = hsum256(acc1), d2 = hsum256(acc2), d3 = hsum256(acc3);
-                for (; i < k; ++i) {
-                    const float av = aRow[i];
-                    d0 += av * b0[i];
-                    d1 += av * b1[i];
-                    d2 += av * b2[i];
-                    d3 += av * b3[i];
-                }
-                cRow[n] = d0 + bias0;
-                cRow[n + 1] = d1 + bias1;
-                cRow[n + 2] = d2 + bias2;
-                cRow[n + 3] = d3 + bias3;
+    for (; n + 3 < colEnd; n += 4) {
+        unpack_q4_row_f32(q4B + std::ptrdiff_t(n) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n) * groupsPerRow, k, g_tls.b0.data());
+        unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 1) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n + 1) * groupsPerRow, k, g_tls.b1.data());
+        unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 2) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n + 2) * groupsPerRow, k, g_tls.b2.data());
+        unpack_q4_row_f32(q4B + std::ptrdiff_t(n + 3) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n + 3) * groupsPerRow, k, g_tls.b3.data());
+        const float bias0 = bias ? bias[n] : 0.f;
+        const float bias1 = bias ? bias[n + 1] : 0.f;
+        const float bias2 = bias ? bias[n + 2] : 0.f;
+        const float bias3 = bias ? bias[n + 3] : 0.f;
+        const float* b0 = g_tls.b0.data();
+        const float* b1 = g_tls.b1.data();
+        const float* b2 = g_tls.b2.data();
+        const float* b3 = g_tls.b3.data();
+        for (int m = 0; m < rows; ++m) {
+            const float* aRow = a + std::ptrdiff_t(m) * k;
+            float* cRow = c + std::ptrdiff_t(m) * cols;
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+            __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+            int i = 0;
+            for (; i + 7 < k; i += 8) {
+                const __m256 va = _mm256_loadu_ps(aRow + i);
+                acc0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b0 + i), acc0);
+                acc1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b1 + i), acc1);
+                acc2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b2 + i), acc2);
+                acc3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b3 + i), acc3);
             }
+            float d0 = hsum256(acc0), d1 = hsum256(acc1), d2 = hsum256(acc2), d3 = hsum256(acc3);
+            for (; i < k; ++i) {
+                const float av = aRow[i];
+                d0 += av * b0[i];
+                d1 += av * b1[i];
+                d2 += av * b2[i];
+                d3 += av * b3[i];
+            }
+            cRow[n] = d0 + bias0;
+            cRow[n + 1] = d1 + bias1;
+            cRow[n + 2] = d2 + bias2;
+            cRow[n + 3] = d3 + bias3;
         }
     }
     for (; n < colEnd; ++n) {
-        unpack_q4_row_f32(q4B + std::ptrdiff_t(n) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n) * groupsPerRow, k,
-                          groupSize, g_tls.b0.data(), useAvx2);
+        unpack_q4_row_f32(q4B + std::ptrdiff_t(n) * rowPackedBytes, scalesF16 + std::ptrdiff_t(n) * groupsPerRow, k, g_tls.b0.data());
         const float bn = bias ? bias[n] : 0.f;
         const float* bRow = g_tls.b0.data();
         for (int m = 0; m < rows; ++m) {
             const float* aRow = a + std::ptrdiff_t(m) * k;
-            float sum = 0.f;
+            __m256 acc = _mm256_setzero_ps();
             int i = 0;
-            if (useAvx2) {
-                __m256 acc = _mm256_setzero_ps();
-                for (; i + 7 < k; i += 8)
-                    acc = _mm256_fmadd_ps(_mm256_loadu_ps(aRow + i), _mm256_loadu_ps(bRow + i), acc);
-                sum = hsum256(acc);
-            }
+            for (; i + 7 < k; i += 8)
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(aRow + i), _mm256_loadu_ps(bRow + i), acc);
+            float sum = hsum256(acc);
             for (; i < k; ++i)
                 sum += aRow[i] * bRow[i];
             c[std::ptrdiff_t(m) * cols + n] = sum + bn;
@@ -536,29 +477,19 @@ void gemm1x1F32Range(int /*oc*/, int hw, int ic, const float* w, const float* x,
     }
 }
 
-void gemm1x1Q4Range_avx2(int /*oc*/, int hw, int ic, int groupsPerRow, int groupSize, const std::uint8_t* q4W,
+void gemm1x1Q4Range_avx2(int /*oc*/, int hw, int ic, int groupsPerRow, const std::uint8_t* q4W,
                          const std::uint16_t* scalesF16, const float* x, const float* bias, float* y, int ocStart,
-                         int ocEnd, bool useAvx2) {
+                         int ocEnd) {
     if (hw <= 0 || ocStart >= ocEnd)
         return;
-    const std::ptrdiff_t rowPackedBytes = std::ptrdiff_t(groupsPerRow) * (groupSize >> 1);
+    const std::ptrdiff_t rowPackedBytes = std::ptrdiff_t(groupsPerRow) * 32;
     g_tls.w0.resize(static_cast<std::size_t>(ic));
-    if (!useAvx2) {
-        for (int o = ocStart; o < ocEnd; ++o) {
-            unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * rowPackedBytes, scalesF16 + std::ptrdiff_t(o) * groupsPerRow,
-                              ic, groupSize, g_tls.w0.data(), false);
-            gemm1x1F32Range(1, hw, ic, g_tls.w0.data(), x, bias ? (bias + o) : nullptr, y + std::ptrdiff_t(o) * hw, hw,
-                            0, 1);
-        }
-        return;
-    }
     g_tls.w1.resize(static_cast<std::size_t>(ic));
     int o = ocStart;
     for (; o + 1 < ocEnd; o += 2) {
-        unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * rowPackedBytes, scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic,
-                          groupSize, g_tls.w0.data(), true);
+        unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * rowPackedBytes, scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic, g_tls.w0.data());
         unpack_q4_row_f32(q4W + std::ptrdiff_t(o + 1) * rowPackedBytes,
-                          scalesF16 + std::ptrdiff_t(o + 1) * groupsPerRow, ic, groupSize, g_tls.w1.data(), true);
+                          scalesF16 + std::ptrdiff_t(o + 1) * groupsPerRow, ic, g_tls.w1.data());
         const float* w0 = g_tls.w0.data();
         const float* w1 = g_tls.w1.data();
         const float b0 = bias ? bias[o] : 0.f;
@@ -619,8 +550,7 @@ void gemm1x1Q4Range_avx2(int /*oc*/, int hw, int ic, int groupsPerRow, int group
         }
     }
     if (o < ocEnd) {
-        unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * rowPackedBytes, scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic,
-                          groupSize, g_tls.w0.data(), true);
+        unpack_q4_row_f32(q4W + std::ptrdiff_t(o) * rowPackedBytes, scalesF16 + std::ptrdiff_t(o) * groupsPerRow, ic, g_tls.w0.data());
         const float* w = g_tls.w0.data();
         const float b = bias ? bias[o] : 0.f;
         const __m256 bv = _mm256_set1_ps(b);
@@ -734,7 +664,7 @@ struct Tensor {
     std::vector<std::uint8_t> q4Packed;
 
     std::size_t numel() const noexcept { return element_count(dims); }
-    bool is_q4() const noexcept { return storage == kStoreQ4Group || storage == kStoreQ4Group64; }
+    bool is_q4() const noexcept { return storage == kStoreQ4Group64; }
 
     void reset() {
         dims.clear();
@@ -908,7 +838,6 @@ struct OknnModel::Impl {
 
     std::mutex runMutex;
     std::vector<Tensor> values;
-    std::vector<float> im2colBuf;
     std::vector<std::vector<float>> f32Scratch;
 
     const Tensor& tensor(std::int32_t id) const { return isInit[id] ? inits[id] : values[id]; }
@@ -1056,10 +985,9 @@ struct OknnModel::Impl {
                 });
             } else if (w.is_q4()) {
                 const int gpr = static_cast<int>(w.qGroupsPerRow);
-                const int gsz = static_cast<int>(w.qGroupSize);
                 pool.run(oc, 8, [&](int o0, int o1) {
-                    gemm1x1Q4Range_avx2(oc, hw, ic, gpr, gsz, w.q4Packed.data(), w.q4Scales.data(), x.f32.data(),
-                                        biasPtr, y.f32.data(), o0, o1, avx2);
+                    gemm1x1Q4Range_avx2(oc, hw, ic, gpr, w.q4Packed.data(), w.q4Scales.data(), x.f32.data(),
+                                        biasPtr, y.f32.data(), o0, o1);
                 });
             } else {
                 pool.run(oc, 8, [&](int o0, int o1) {
@@ -1090,8 +1018,7 @@ struct OknnModel::Impl {
                     const bool useQ8 = (w.storage == kStoreQ8Row);
                     const bool useQ4 = w.is_q4();
                     const int gpr = static_cast<int>(w.qGroupsPerRow);
-                    const int gsz = static_cast<int>(w.qGroupSize);
-                    const std::ptrdiff_t rowPacked = std::ptrdiff_t(gpr) * (gsz >> 1);
+                    const std::ptrdiff_t rowPacked = std::ptrdiff_t(gpr) * 32;
                     const std::int8_t* qW = useQ8 ? (w.qData.data() + wRowOff * kDim) : nullptr;
                     const float* sc = useQ8 ? (w.qScales.data() + wRowOff) : nullptr;
                     const std::uint8_t* q4W = useQ4 ? (w.q4Packed.data() + wRowOff * rowPacked) : nullptr;
@@ -1141,7 +1068,7 @@ struct OknnModel::Impl {
                             if (useQ8) {
                                 gemm1x1Q8Range_avx2(ocPerG, chunk, kDim, qW, sc, g_tls.col.data(), gBias, g_tls.out.data(), 0, ocPerG);
                             } else if (useQ4) {
-                                gemm1x1Q4Range_avx2(ocPerG, chunk, kDim, gpr, gsz, q4W, q4S, g_tls.col.data(), gBias, g_tls.out.data(), 0, ocPerG, avx2);
+                                gemm1x1Q4Range_avx2(ocPerG, chunk, kDim, gpr, q4W, q4S, g_tls.col.data(), gBias, g_tls.out.data(), 0, ocPerG);
                             } else {
                                 gemm1x1F32Range(ocPerG, chunk, kDim, fW, g_tls.col.data(), gBias, g_tls.out.data(), chunk, 0, ocPerG);
                             }
@@ -1153,45 +1080,8 @@ struct OknnModel::Impl {
                         }
                     });
                 } else {
-                    im2colBuf.resize(std::size_t(kDim) * hw);
-                    for (int oy = 0; oy < oh; ++oy) {
-                        for (int ox = 0; ox < ow; ++ox) {
-                            const int p = oy * ow + ox;
-                            int kr = 0;
-                            for (int c = 0; c < icPerG; ++c) {
-                                const float* xc = xGrp + std::ptrdiff_t(c) * ih * iw;
-                                for (int ky = 0; ky < kh; ++ky) {
-                                    const int iy = oy * sh - pt + ky * dh;
-                                    for (int kx = 0; kx < kw; ++kx) {
-                                        const int ix = ox * sw - pl + kx * dw;
-                                        im2colBuf[std::ptrdiff_t(kr) * hw + p] =
-                                            (iy >= 0 && iy < ih && ix >= 0 && ix < iw) ? xc[iy * iw + ix] : 0.f;
-                                        ++kr;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (w.storage == kStoreQ8Row) {
-                        const std::int8_t* qW = w.qData.data() + wRowOff * kDim;
-                        const float* sc = w.qScales.data() + wRowOff;
-                        pool.run(ocPerG, 8, [&](int o0, int o1) {
-                            gemm1x1Q8Range_avx2(ocPerG, hw, kDim, qW, sc, im2colBuf.data(), gBias, yGrp, o0, o1);
-                        });
-                    } else if (w.is_q4()) {
-                        const int gpr = static_cast<int>(w.qGroupsPerRow);
-                        const int gsz = static_cast<int>(w.qGroupSize);
-                        const std::uint8_t* q4W = w.q4Packed.data() + wRowOff * gpr * (gsz >> 1);
-                        const std::uint16_t* q4S = w.q4Scales.data() + wRowOff * gpr;
-                        pool.run(ocPerG, 8, [&](int o0, int o1) {
-                            gemm1x1Q4Range_avx2(ocPerG, hw, kDim, gpr, gsz, q4W, q4S, im2colBuf.data(), gBias, yGrp, o0, o1, avx2);
-                        });
-                    } else {
-                        const float* fW = w.f32.data() + wRowOff * kDim;
-                        pool.run(ocPerG, 8, [&](int o0, int o1) {
-                            gemm1x1F32Range(ocPerG, hw, kDim, fW, im2colBuf.data(), gBias, yGrp, hw, o0, o1);
-                        });
-                    }
+                    if (err) *err = "Dilated Conv pruned in v0.3.0";
+                    return false;
                 }
             }
         }
@@ -1619,10 +1509,9 @@ struct OknnModel::Impl {
                 });
             } else if (b.is_q4()) {
                 const int gpr = static_cast<int>(b.qGroupsPerRow);
-                const int gsz = static_cast<int>(b.qGroupSize);
                 pool.run(nBlocks, 8, [&](int b0, int b1) {
-                    gemmRowQ4Range_avx2(rows, n, k, gpr, gsz, a.f32.data(), b.q4Packed.data(), b.q4Scales.data(),
-                                        biasPtr, y.f32.data(), b0 * 4, std::min(n, b1 * 4), avx2);
+                    gemmRowQ4Range_avx2(rows, n, k, gpr, a.f32.data(), b.q4Packed.data(), b.q4Scales.data(),
+                                        biasPtr, y.f32.data(), b0 * 4, std::min(n, b1 * 4));
                 });
             } else {
                 pool.run(nBlocks, 8, [&](int b0, int b1) {
@@ -1955,29 +1844,6 @@ struct OknnModel::Impl {
             y.i64 = x.dims;
             return true;
         }
-        case kOpBatchNorm: {
-            const Tensor& x = tensor(node.inputs[0]);
-            const Tensor& gamma = tensor(node.inputs[1]);
-            const Tensor& beta = tensor(node.inputs[2]);
-            const Tensor& mean = tensor(node.inputs[3]);
-            const Tensor& var = tensor(node.inputs[4]);
-            const float eps = node.floats.empty() ? 1e-5f : node.floats[0];
-            const int n = static_cast<int>(x.dims[0]), c = static_cast<int>(x.dims[1]);
-            const std::size_t hw = x.numel() / (std::size_t(n) * c);
-            Tensor& y = values[node.outputs[0]];
-            y.dtype = kF32; y.storage = kStoreF32; y.dims = x.dims;
-            allocF32(y, x.f32.size());
-            for (int b = 0; b < n; ++b) {
-                for (int ch = 0; ch < c; ++ch) {
-                    const float sc = gamma.f32[ch] / std::sqrt(var.f32[ch] + eps);
-                    const float sh = beta.f32[ch] - mean.f32[ch] * sc;
-                    const float* xp = x.f32.data() + (std::ptrdiff_t(b) * c + ch) * hw;
-                    float* yp = y.f32.data() + (std::ptrdiff_t(b) * c + ch) * hw;
-                    for (std::size_t i = 0; i < hw; ++i) yp[i] = xp[i] * sc + sh;
-                }
-            }
-            return true;
-        }
         case kOpSplit:
             return execSplit(node, err);
         default:
@@ -2053,16 +1919,6 @@ bool OknnModel::load_memory(const std::uint8_t* bytes, std::size_t size, std::st
         byteShuffled = (flags & 0x01u) != 0;
         bytes = inflated.data();
         size = inflated.size();
-    } else if (size >= 12 && std::memcmp(bytes, kMagicZ, 8) == 0) {
-        std::uint32_t raw_sz = 0;
-        std::memcpy(&raw_sz, bytes + 8, sizeof(raw_sz));
-        if (raw_sz < 24 || raw_sz > 512u * 1024u * 1024u ||
-            !zlib_decompress(bytes + 12, size - 12, inflated, raw_sz) || inflated.size() != raw_sz) {
-            if (error_out) *error_out = "Corrupt compressed .oknn (OKAPNZ01)";
-            return false;
-        }
-        bytes = inflated.data();
-        size = inflated.size();
     }
 
     ByteReader rd{bytes, size};
@@ -2106,10 +1962,10 @@ bool OknnModel::load_memory(const std::uint8_t* bytes, std::size_t size, std::st
             if (!rd.read(t.qRows) || !rd.read(t.qCols) || std::size_t(t.qRows) * t.qCols != n ||
                 !rd.readVecShuffled(t.qScales, t.qRows, byteShuffled) || !rd.readVec(t.qData, n))
                 return false;
-        } else if (st == kStoreQ4Group || st == kStoreQ4Group64) {
+        } else if (st == kStoreQ4Group64) {
             if (!rd.read(t.qRows) || !rd.read(t.qCols) || std::size_t(t.qRows) * t.qCols != n)
                 return false;
-            t.qGroupSize = (st == kStoreQ4Group64) ? 64u : 32u;
+            t.qGroupSize = 64u;
             t.qGroupsPerRow = (t.qCols + t.qGroupSize - 1u) / t.qGroupSize;
             const std::size_t totalGroups = static_cast<std::size_t>(t.qRows) * t.qGroupsPerRow;
             const std::size_t packedBytesPerGroup = t.qGroupSize >> 1;
@@ -2161,7 +2017,6 @@ bool OknnModel::run(const float* input, int n, int c, int h, int w, OknnOutput& 
         ~RunCleanupGuard() noexcept {
             std::vector<Tensor>().swap(imp->values);
             std::vector<std::vector<float>>().swap(imp->f32Scratch);
-            std::vector<float>().swap(imp->im2colBuf);
             shared_worker_pool().trim_all_tls();
             _heapmin();
         }

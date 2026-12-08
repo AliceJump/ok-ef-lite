@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -60,29 +61,38 @@ struct ZiplineNode {
 
 struct PosePacket {
     bool valid{false};
+    bool has_heading{false};
+    bool flow_alive{true};
     std::string map_id;
+    std::string health_state; // "ok", "decoding", "no_connection", "missed_handshake", "handshake_pending", "backend_down"
     double x{0.0};
     double y{0.0};
     double z{0.0};
     double heading_deg{0.0};
+    double speed{0.0};
+    double age_s{0.0};
+    int flow_id{-1};
 };
 
 class Win32Device {
 public:
-    Win32Device() = default;
-    ~Win32Device() = default;
+    Win32Device();
+    ~Win32Device();
 
     // Window discovery & launch
     GameWindowInfo refresh_game_window();
     GameWindowInfo current_window() const;
     bool launch_game(const std::wstring& configured_path = {}, std::string* err = nullptr);
     bool bring_to_front();
+    bool close_game(bool force_kill = false);
 
     // Capture (WGC / PrintWindow / BitBlt) + optional UID privacy mask
     void set_capture_backend(CaptureBackend backend) noexcept { capture_backend_ = backend; }
     CaptureBackend capture_backend() const noexcept { return capture_backend_; }
     void set_uid_mask_enabled(bool enabled) noexcept { mask_uid_ = enabled; }
     bool capture_frame(FrameBuffer& out, std::string* err = nullptr);
+    bool capture_wgc_window(HWND hwnd, int client_w, int client_h, FrameBuffer& out, std::string* err = nullptr);
+    void release_wgc() noexcept;
 
     // EfInteraction (Background PostMessageW & Foreground SendInput with cursor save/restore)
     void set_interaction_backend(InteractionBackend backend) noexcept { interaction_backend_ = backend; }
@@ -90,13 +100,25 @@ public:
 
     bool click(int client_x, int client_y, int button = 0, int hold_ms = 35);
     bool click_norm(double nx, double ny, int button = 0, int hold_ms = 35);
+    bool click_with_modifier(WORD mod_vk, int client_x, int client_y, int button = 0, int hold_ms = 35);
+    bool drag_scan_area(NormBox area, int rows = 5, int row_duration_ms = 160);
     bool drag_client(int x0, int y0, int x1, int y1, int duration_ms = 240);
+    bool move_cursor_smooth(double nx0, double ny0, double nx1, double ny1, int duration_ms = 300);
+    bool drag_norm_fg(double nx0, double ny0, double nx1, double ny1, int duration_ms = 300);
+    bool move_mouse_delta(int dx, int dy, bool activate = true, int steps = 2, int step_delay_ms = 5);
     bool scroll_client(int client_x, int client_y, int wheel_delta);
     bool rotate_camera_yaw(double delta_deg, double pixels_per_deg = 8.4);
     bool send_key(std::string_view key_name, int hold_ms = 40);
     bool key_down(std::string_view key_name);
     bool key_up(std::string_view key_name);
     static WORD parse_vk(std::string_view key_name) noexcept;
+    static bool is_key_down_async(std::string_view key_name) noexcept;
+
+    // EndCommandMixin & Post-Task System Actions
+    static bool is_process_running(std::wstring_view exe_name);
+    static bool run_external_command(std::string_view cmd, std::string_view work_dir, bool wait_exit,
+                                     bool skip_if_running, std::string* err = nullptr);
+    static bool execute_post_action(std::string_view action_zh, Win32Device& dev, std::string* err = nullptr);
 
     // Windows Task Scheduler (schtasks.exe)
     static std::vector<ScheduledTaskEntry> list_scheduled_tasks();
@@ -128,6 +150,10 @@ private:
     CaptureBackend capture_backend_{CaptureBackend::Wgc};
     InteractionBackend interaction_backend_{InteractionBackend::PostMessageBg};
     bool mask_uid_{true};
+
+    struct WgcState;
+    std::mutex wgc_mutex_;
+    std::unique_ptr<WgcState> wgc_;
 };
 
 } // namespace okef

@@ -1,4 +1,7 @@
 #include "task_engine.h"
+#include "batch1_tasks.h"
+#include "combat_suite.h"
+#include "world_nav_tasks.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -513,7 +516,11 @@ CombatDecisionSnapshot CombatScheduler::decide_next(const CombatHudSnapshot& hud
 }
 
 TaskEngine::TaskEngine(const PakArchive& pak, AppConfigStore& store, Win32Device& device)
-    : pak_(pak), store_(store), device_(device) {}
+    : pak_(pak),
+      store_(store),
+      device_(device),
+      localizer_(std::make_unique<WorldLocalizer>()),
+      item_nav_(std::make_unique<ItemNavigatorState>()) {}
 
 TaskEngine::~TaskEngine() {
     quit_triggers_.store(true, std::memory_order_release);
@@ -551,7 +558,6 @@ bool TaskEngine::init(const std::filesystem::path& app_root, std::string* err) {
         }
     }
 
-    // trigger_thread_ is spawned lazily only when the user enables at least one world trigger!
     quit_triggers_.store(false, std::memory_order_release);
 
     log("INFO", "Engine", "OK-EF Lite 原生战术引擎就绪 · 模板 " + std::to_string(templates_.names().size()) +
@@ -687,6 +693,7 @@ void TaskEngine::stop() {
         active_task_.clear();
         active_stage_.clear();
         latest_overlay_.active = false;
+        latest_overlay_.has_arrow = false;
         latest_overlay_.boxes.clear();
     }
 }
@@ -743,13 +750,31 @@ void TaskEngine::worker_main(std::string task_class) {
         active_task_.clear();
         active_stage_.clear();
         latest_overlay_.active = false;
+        latest_overlay_.has_arrow = false;
     }
     log("INFO", "Task", "任务结束: " + task_class);
 }
 
 void TaskEngine::execute_daily_pipeline() {
     JsonVal daily_cfg = store_.get_task_config("DailyTask");
-    const bool multi_acc = daily_cfg.get("启用多账号").as_bool(false);
+    const bool ext_cmd_on = daily_cfg.get("⭐执行外部命令").as_bool(false);
+    const std::string ext_cmd = daily_cfg.get("外部命令").as_string();
+    const std::string ext_cwd = daily_cfg.get("外部命令起始于").as_string();
+    const bool ext_wait = daily_cfg.get("外部命令等待退出").as_bool(false);
+    const bool ext_skip_running = daily_cfg.get("外部命令已运行时跳过").as_bool(false);
+    const std::string ext_when = daily_cfg.get("外部命令执行时机").is_string()
+                                     ? daily_cfg.get("外部命令执行时机").as_string()
+                                     : "任务最后";
+
+    if (ext_cmd_on && ext_when == "任务开始" && !ext_cmd.empty()) {
+        std::string cmd_err;
+        if (!Win32Device::run_external_command(ext_cmd, ext_cwd, ext_wait, ext_skip_running, &cmd_err))
+            log("WARN", "EndCmd", cmd_err);
+        else
+            log("INFO", "EndCmd", "已在一条龙开始前触发外部命令");
+    }
+
+    const bool multi_acc = daily_cfg.get("多账户模式").as_bool(false) || daily_cfg.get("启用多账号").as_bool(false);
     std::vector<AccountEntry> accounts = store_.list_accounts();
     if (!multi_acc || accounts.empty()) {
         AccountEntry single;
@@ -760,11 +785,38 @@ void TaskEngine::execute_daily_pipeline() {
 
     std::string summary_rows;
     int executed_stages = 0;
+    std::string prev_username;
 
     for (const auto& acc : accounts) {
         if (stop_flag_.load(std::memory_order_acquire))
             break;
+        daily_boat_confirmed_ = false;
+        localizer_->invalidate();
         log("INFO", "Daily", "=== 一条龙账号阶段: " + acc.username + " ===");
+
+        // Multi-account LoginMixin masked phone switch
+        if (multi_acc && !acc.username.empty() && acc.username != "当前登录账号") {
+            if (device_.refresh_game_window().connected()) {
+                TaskContext login_ctx(
+                    pak_, store_, device_, templates_, ocr_, "LoginFlow",
+                    [this](int ms) { return this->wait_or_abort(ms); },
+                    [this](std::string_view lv, std::string_view msg) { this->log(lv, "Login", msg); },
+                    [this](const FrameBuffer& fb_in, std::string_view banner, const std::vector<OverlayBoxItem>& boxes) {
+                        std::lock_guard<std::mutex> lock(this->state_mutex_);
+                        this->latest_frame_ = fb_in;
+                        this->latest_overlay_.active = true;
+                        this->latest_overlay_.status_banner = std::string(banner);
+                        this->latest_overlay_.boxes = boxes;
+                    },
+                    &daily_boat_confirmed_);
+                if (!LoginFlow::login_flow(login_ctx, acc.username, prev_username)) {
+                    log("WARN", "Login", "账号切换失败，安全跳过该账号日常阶段: " + acc.username);
+                    summary_rows += "<tr><td>" + acc.username + "</td><td>登录切号</td><td>失败跳过</td></tr>\n";
+                    continue;
+                }
+            }
+            prev_username = acc.username;
+        }
 
         JsonVal eff_daily = store_.get_task_config("DailyTask", acc.account_id);
         for (const auto& stage_cls : store_.daily_fixed_order()) {
@@ -807,7 +859,8 @@ void TaskEngine::execute_daily_pipeline() {
                        summary_rows + "</table></body></html>";
     write_file_bytes(app_root_ / "logs" / "latest_daily_report.html", html);
 
-    if (daily_cfg.get("发送邮件通知").as_bool(false) || daily_cfg.get("邮件通知").as_bool(false)) {
+    if (daily_cfg.get("邮件发送汇总").as_bool(false) || daily_cfg.get("发送邮件通知").as_bool(false) ||
+        daily_cfg.get("邮件通知").as_bool(false)) {
         std::string mail_err;
         JsonVal email_cfg = store_.get_global_config("Email Config");
         if (Win32Device::send_smtp_notification(email_cfg, "日常一条龙完成 (" + std::to_string(executed_stages) + " 项)",
@@ -815,6 +868,29 @@ void TaskEngine::execute_daily_pipeline() {
             log("INFO", "Notice", "已发送一条龙汇总邮件通知");
         } else {
             log("WARN", "Notice", "邮件发送失败: " + mail_err);
+        }
+    }
+
+    if (!stop_flag_.load(std::memory_order_acquire)) {
+        if (ext_cmd_on && ext_when != "任务开始" && !ext_cmd.empty()) {
+            std::string cmd_err;
+            if (!Win32Device::run_external_command(ext_cmd, ext_cwd, ext_wait, ext_skip_running, &cmd_err))
+                log("WARN", "EndCmd", cmd_err);
+            else
+                log("INFO", "EndCmd", "已在一条龙完成后触发外部命令");
+        }
+
+        if (daily_cfg.get("仅退出游戏").as_bool(false) || daily_cfg.get("Exit After Task").as_bool(false)) {
+            log("INFO", "Daily", "一条龙结束，按配置关闭游戏进程");
+            device_.close_game(false);
+        } else {
+            JsonVal basic = store_.get_global_config("Basic Options");
+            std::string post_act = basic.get("完成后动作").as_string();
+            if (!post_act.empty() && post_act != "保持待机") {
+                std::string perr;
+                log("INFO", "Daily", "执行完成后系统动作: " + post_act);
+                Win32Device::execute_post_action(post_act, device_, &perr);
+            }
         }
     }
 }
@@ -826,6 +902,7 @@ void TaskEngine::execute_combat_step(const JsonVal& battle_cfg) {
         return;
 
     CombatHudSnapshot hud = analyze_combat_hud(fb.view());
+    hud.skill_points = std::max(hud.skill_points, CombatRuntime::compute_sp_bar_progress_4k(fb.view()));
     auto yolo_hits = yolo_.detect(fb.view(), 0.48f, 0.45f);
     bool ended = !yolo_hits.empty();
 
@@ -864,18 +941,41 @@ void TaskEngine::execute_combat_step(const JsonVal& battle_cfg) {
 
 void TaskEngine::execute_single_domain_task(const TaskSchema& schema, std::string_view account_id) {
     JsonVal cfg = store_.get_task_config(schema.class_name, account_id);
-    (void)cfg;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         active_stage_ = schema.name;
     }
 
+    auto make_task_ctx = [&]() {
+        TaskContext tc(
+            pak_, store_, device_, templates_, ocr_, schema.name,
+            [this](int ms) { return this->wait_or_abort(ms); },
+            [this, cls = schema.class_name](std::string_view lv, std::string_view msg) { this->log(lv, cls, msg); },
+            [this](const FrameBuffer& fb_in, std::string_view banner, const std::vector<OverlayBoxItem>& boxes) {
+                std::lock_guard<std::mutex> lock(this->state_mutex_);
+                this->latest_frame_ = fb_in;
+                this->latest_overlay_.active = true;
+                this->latest_overlay_.status_banner = std::string(banner);
+                this->latest_overlay_.boxes = boxes;
+            },
+            &daily_boat_confirmed_);
+        tc.set_arrow_overlay_callback(
+            [this](bool has_arrow, double angle_deg, std::string_view banner, const std::vector<OverlayBoxItem>& boxes) {
+                std::lock_guard<std::mutex> lock(this->state_mutex_);
+                this->latest_overlay_.active = true;
+                this->latest_overlay_.has_arrow = has_arrow;
+                this->latest_overlay_.arrow_angle_deg = angle_deg;
+                this->latest_overlay_.status_banner = std::string(banner);
+                if (!boxes.empty())
+                    this->latest_overlay_.boxes = boxes;
+            });
+        return tc;
+    };
+
     if (schema.class_name == "TestStartGame") {
-        std::string lerr;
-        if (device_.launch_game(L"", &lerr))
-            log("INFO", schema.class_name, "已拉起或聚焦游戏窗口");
-        else
-            log("WARN", schema.class_name, lerr);
+        TaskContext ctx = make_task_ctx();
+        bool handled = false;
+        Batch1Tasks::try_dispatch(schema.class_name, ctx, cfg, handled);
         return;
     }
 
@@ -892,50 +992,43 @@ void TaskEngine::execute_single_domain_task(const TaskSchema& schema, std::strin
         return;
     }
 
-    FrameBuffer fb;
-    if (device_.capture_frame(fb)) {
-        OverlayFrameState ov;
-        ov.active = true;
-        ov.status_banner = schema.name;
-
-        if (const FrameBuffer* arrow = templates_.arrow_image()) {
-            RectI mm_center = NormBox{0.072, 0.118, 0.045, 0.080}.to_pixels(fb.width, fb.height);
-            auto heading = detect_arrow_heading(fb.view().subview(mm_center), arrow->view(), 0.55);
-            if (heading.valid) {
-                ov.has_arrow = true;
-                ov.arrow_angle_deg = heading.angle_deg;
-            }
-        }
-
-        const bool is_combat = (schema.tab_id == "DUNGEON" || schema.tab_id == "COMBAT" ||
-                                schema.class_name == "AutoCombatTask" || schema.class_name == "RealtimeYoloScanTask");
-        if (is_combat) {
-            JsonVal bcfg = store_.get_global_config("Battle Config");
-            combat_.reset();
-            for (int tick = 0; tick < 600 && wait_or_abort(180); ++tick) {
-                execute_combat_step(bcfg);
-                if (latest_combat_decision().battle_ended) {
-                    log("INFO", schema.class_name, "检测到战斗结算界面，完成当前轮次");
-                    break;
-                }
-            }
+    // 1. Batch-1 Pure-UI, Dijiang & World Triggers (16 schemas)
+    {
+        TaskContext ctx = make_task_ctx();
+        bool handled = false;
+        bool ok = Batch1Tasks::try_dispatch(schema.class_name, ctx, cfg, handled);
+        if (handled) {
+            log(ok ? "INFO" : "WARN", schema.class_name,
+                ok ? (schema.name + " 状态机执行完成") : (schema.name + " 状态机未满足条件或提前结束"));
             return;
         }
-
-        auto ocr_lines = ocr_.recognize(fb.view(), NormBox{0.05, 0.05, 0.90, 0.90}.to_pixels(fb.width, fb.height));
-        for (const auto& ln : ocr_lines) {
-            ov.boxes.push_back({ln.box, ln.text, 0xFFFFFA00u});
-        }
-        const int fw = fb.width, fh = fb.height;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            latest_frame_ = std::move(fb);
-            latest_overlay_ = std::move(ov);
-        }
-        log("INFO", schema.class_name,
-            "捕获 " + std::to_string(fw) + "x" + std::to_string(fh) + " 帧 · OCR 识别 " +
-                std::to_string(ocr_lines.size()) + " 处文本区域");
     }
+
+    // 2. Liaison, Dungeon, Boss, Arena, TimedCombat & TemplateMonitor Suite (11 schemas)
+    {
+        TaskContext ctx = make_task_ctx();
+        bool handled = false;
+        bool ok = CombatSuite::try_dispatch(schema.class_name, ctx, yolo_, combat_, cfg, handled);
+        if (handled) {
+            log(ok ? "INFO" : "WARN", schema.class_name,
+                ok ? (schema.name + " 状态机执行完成") : (schema.name + " 状态机未满足条件或提前结束"));
+            return;
+        }
+    }
+
+    // 3. Regional Economy, Delegation, Farm, 28-Route Photo, 3D Delivery & ItemNavigator Suite (9 schemas)
+    {
+        TaskContext ctx = make_task_ctx();
+        bool handled = false;
+        bool ok = WorldNavTasks::try_dispatch(schema.class_name, ctx, nav_, *localizer_, *item_nav_,
+                                              cfg, account_id, handled);
+        if (handled) {
+            log(ok ? "INFO" : "WARN", schema.class_name,
+                ok ? (schema.name + " 状态机执行完成") : (schema.name + " 状态机未满足条件或提前结束"));
+            return;
+        }
+    }
+    log("WARN", schema.class_name, "未识别的任务类型: " + schema.class_name);
 }
 
 bool TaskEngine::is_trigger_enabled(std::string_view class_name) const {
@@ -960,14 +1053,14 @@ void TaskEngine::set_trigger_enabled(std::string_view class_name, bool enabled) 
 
 void TaskEngine::trigger_loop() {
     while (!quit_triggers_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
         if (quit_triggers_.load(std::memory_order_acquire))
             break;
         if (status_.load(std::memory_order_acquire) != RunStatus::Idle)
             continue;
 
         bool any_on = false;
-        bool auto_combat = false, auto_pick = false, auto_dialog = false;
+        bool auto_combat = false, auto_pick = false, auto_dialog = false, item_nav_on = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             for (const auto& [k, v] : trigger_enabled_) {
@@ -976,6 +1069,7 @@ void TaskEngine::trigger_loop() {
                 if (k == "AutoCombatTask") auto_combat = true;
                 if (k == "AutoPickTask") auto_pick = true;
                 if (k == "AutoInteractionTask" || k == "AutoSkipDialogTask") auto_dialog = true;
+                if (k == "ItemNavigatorTask") item_nav_on = true;
             }
         }
         if (!any_on)
@@ -985,21 +1079,48 @@ void TaskEngine::trigger_loop() {
         if (!gw.connected())
             continue;
 
-        if (auto_combat) {
-            JsonVal bcfg = store_.get_global_config("Battle Config");
-            execute_combat_step(bcfg);
-        } else if (auto_pick || auto_dialog) {
-            FrameBuffer fb;
-            if (device_.capture_frame(fb)) {
-                if (auto_pick) {
-                    JsonVal keys = store_.get_global_config("Key Config");
-                    std::string fkey = keys.get("Interact Key").is_string() ? keys.get("Interact Key").as_string() : "f";
-                    MatchHit f_hit = templates_.find_one(fb.view(), "pick_f", 0.78);
-                    if (f_hit.found)
-                        device_.send_key(fkey, 30);
+        TaskContext trig_ctx(
+            pak_, store_, device_, templates_, ocr_, "WorldTrigger",
+            [this](int ms) {
+                int elapsed = 0;
+                while (elapsed < ms) {
+                    if (this->quit_triggers_.load(std::memory_order_acquire) ||
+                        this->status_.load(std::memory_order_acquire) != RunStatus::Idle)
+                        return false;
+                    int step = std::min(50, ms - elapsed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(step));
+                    elapsed += step;
                 }
-            }
-        }
+                return !this->quit_triggers_.load(std::memory_order_acquire) &&
+                       this->status_.load(std::memory_order_acquire) == RunStatus::Idle;
+            },
+            [this](std::string_view lv, std::string_view msg) { this->log(lv, "Trigger", msg); },
+            [this](const FrameBuffer& fb_in, std::string_view banner, const std::vector<OverlayBoxItem>& boxes) {
+                std::lock_guard<std::mutex> lock(this->state_mutex_);
+                this->latest_frame_ = fb_in;
+                this->latest_overlay_.active = true;
+                this->latest_overlay_.status_banner = std::string(banner);
+                this->latest_overlay_.boxes = boxes;
+            });
+        trig_ctx.set_arrow_overlay_callback(
+            [this](bool has_arrow, double angle_deg, std::string_view banner, const std::vector<OverlayBoxItem>& boxes) {
+                std::lock_guard<std::mutex> lock(this->state_mutex_);
+                this->latest_overlay_.active = true;
+                this->latest_overlay_.has_arrow = has_arrow;
+                this->latest_overlay_.arrow_angle_deg = angle_deg;
+                this->latest_overlay_.status_banner = std::string(banner);
+                if (!boxes.empty())
+                    this->latest_overlay_.boxes = boxes;
+            });
+
+        if (auto_combat)
+            CombatRuntime::run_trigger_auto_combat_step(trig_ctx, yolo_, combat_, store_.get_global_config("Battle Config"));
+        if (auto_dialog)
+            Batch1Tasks::run_trigger_auto_interaction(trig_ctx, store_.get_task_config("AutoInteractionTask"));
+        if (auto_pick)
+            Batch1Tasks::run_trigger_auto_pick(trig_ctx, store_.get_task_config("AutoPickTask"));
+        if (item_nav_on)
+            item_nav_->tick(trig_ctx, *localizer_, store_.get_task_config("ItemNavigatorTask"));
     }
 }
 
@@ -1109,99 +1230,6 @@ void TaskEngine::set_plugin_enabled(std::string_view id, bool enabled) {
         if (p.id == id)
             p.enabled = enabled;
     }
-}
-
-std::string TaskEngine::eval_debug_expression(std::string_view expr) {
-    std::string cmd(expr);
-    while (!cmd.empty() && (cmd.front() == ' ' || cmd.front() == '\t')) cmd.erase(cmd.begin());
-    while (!cmd.empty() && (cmd.back() == ' ' || cmd.back() == '\t' || cmd.back() == '\r' || cmd.back() == '\n')) cmd.pop_back();
-
-    if (cmd.empty() || cmd == "help") {
-        return "支持指令:\n"
-               "  status              - 查看游戏窗口、模板库与推理引擎加载状态\n"
-               "  templates           - 列出已裁剪打包的 COCO 模板数量与示例\n"
-               "  maps                - 列出已加载导航网格地图并执行一次 A* 测速\n"
-               "  yolo                - 加载 battle_end.oknn (Q4 AVX2) 并对当前帧/测试帧执行推理测速\n"
-               "  ocr                 - 加载 det.oknn + rec.oknn (Q8 AVX2) 并对当前帧/测试帧执行 OCR 测速\n"
-               "  ast <json>          - 规范化并求值实时条件轮换 AST";
-    }
-    if (cmd == "status") {
-        auto gw = device_.refresh_game_window();
-        std::string out = "Window: ";
-        out += gw.connected() ? ("CONNECTED " + std::to_string(gw.client_w) + "x" + std::to_string(gw.client_h)) : "OFFLINE";
-        out += "\nTemplates: " + std::to_string(templates_.names().size());
-        out += "\nNav Grids: " + std::to_string(nav_.available_maps().size());
-        out += "\nOCR Loaded: ";
-        out += ocr_.is_loaded() ? "Yes" : "Lazy (unloaded)";
-        out += "\nYOLO Loaded: ";
-        out += yolo_.is_loaded() ? "Yes" : "Lazy (unloaded)";
-        return out;
-    }
-    if (cmd == "templates") {
-        auto names = templates_.names();
-        std::string out = "Total templates in okef.pak: " + std::to_string(names.size()) + "\nSample: ";
-        for (std::size_t i = 0; i < std::min<std::size_t>(12, names.size()); ++i) {
-            if (i) out += ", ";
-            out += names[i];
-        }
-        return out;
-    }
-    if (cmd == "maps") {
-        auto maps = nav_.available_maps();
-        auto t0 = std::chrono::steady_clock::now();
-        auto res = nav_.plan_path(maps.empty() ? "" : maps.front(), -20.0, -20.0, 45.0, 45.0,
-                                  store_.get_global_config("Nav Config"));
-        auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-        std::string out = "Maps (" + std::to_string(maps.size()) + "): ";
-        for (std::size_t i = 0; i < maps.size(); ++i) {
-            if (i) out += ", ";
-            out += maps[i];
-        }
-        char tbuf[128]{};
-        std::snprintf(tbuf, sizeof(tbuf), " · expanded=%d · time=%.2f ms", res.expanded_nodes, us / 1000.0);
-        out += "\nA* Benchmark [" + res.map_id + "]: " + res.message + tbuf;
-        return out;
-    }
-    if (cmd == "yolo") {
-        FrameBuffer fb;
-        if (!device_.capture_frame(fb))
-            fb.allocate(1280, 720, 0xFF282828u);
-        std::string err;
-        auto t0 = std::chrono::steady_clock::now();
-        auto hits = yolo_.detect(fb.view(), 0.45f, 0.45f, &err);
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        if (!err.empty())
-            return "YOLO Error: " + err;
-        return "YOLOv8 Q4 (battle_end.oknn) 640x640 AVX2 inference: " + std::to_string(ms) +
-               " ms · detections=" + std::to_string(hits.size());
-    }
-    if (cmd == "ocr") {
-        FrameBuffer fb;
-        if (!device_.capture_frame(fb))
-            fb.allocate(640, 160, 0xFF202020u);
-        std::string err;
-        auto t0 = std::chrono::steady_clock::now();
-        auto lines = ocr_.recognize(fb.view(), {}, 0.45, &err);
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        if (!err.empty())
-            return "OCR Error: " + err;
-        return "PP-OCR Q8 (det.oknn + rec.oknn) AVX2 inference: " + std::to_string(ms) +
-               " ms · text_lines=" + std::to_string(lines.size());
-    }
-    if (cmd.starts_with("ast ")) {
-        JsonVal raw = JsonVal::parse_or_null(cmd.substr(4));
-        std::vector<std::string> warns;
-        JsonVal clean = RotationAst::normalize(raw, &warns);
-        FixedCondProbe probe{{true, false, false, false}, true, 2.0};
-        auto acts = RotationAst::eval_actions(clean, probe);
-        std::string out = "Normalized AST: " + clean.dump(-1) + "\nActions (ult1=T, link=T, skill=2.0): ";
-        for (std::size_t i = 0; i < acts.size(); ++i) {
-            if (i) out += ", ";
-            out += acts[i];
-        }
-        return out;
-    }
-    return "未知表达式: " + cmd + " (输入 help 查看所有调试指令)";
 }
 
 } // namespace okef

@@ -12,6 +12,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -20,6 +21,9 @@
 #include <vector>
 
 namespace okef {
+
+class WorldLocalizer;
+class ItemNavigatorState;
 
 struct WorldPoint2D {
     double x{0.0};
@@ -171,8 +175,6 @@ public:
     bool import_plugin_manifest(const std::filesystem::path& path, std::string* err = nullptr);
     void set_plugin_enabled(std::string_view id, bool enabled);
 
-    std::string eval_debug_expression(std::string_view expr);
-
     void log(std::string_view level, std::string_view src, std::string_view msg);
     std::vector<LogEntry> recent_logs(std::size_t max_count = 300) const;
     void clear_logs();
@@ -195,6 +197,8 @@ private:
     YoloDetector yolo_;
     GridNavPlanner nav_;
     CombatScheduler combat_;
+    std::unique_ptr<WorldLocalizer> localizer_;
+    std::unique_ptr<ItemNavigatorState> item_nav_;
 
     std::atomic<RunStatus> status_{RunStatus::Idle};
     std::atomic<bool> stop_flag_{false};
@@ -210,6 +214,7 @@ private:
     OverlayFrameState latest_overlay_{};
     FrameBuffer latest_frame_{};
     std::vector<PluginEntry> plugins_;
+    bool daily_boat_confirmed_{false};
 
     mutable std::mutex log_mutex_;
     std::deque<LogEntry> logs_;

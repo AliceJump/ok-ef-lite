@@ -198,19 +198,6 @@ bool wic_decode_memory(const void* data, std::size_t size, FrameBuffer& out) {
     return ok;
 }
 
-bool wic_decode_file(const std::filesystem::path& path, FrameBuffer& out) {
-    auto* fac = get_wic_factory();
-    if (!fac)
-        return false;
-    IWICBitmapDecoder* dec = nullptr;
-    HRESULT hr = fac->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
-    if (FAILED(hr) || !dec)
-        return false;
-    bool ok = decode_wic_decoder(fac, dec, out);
-    dec->Release();
-    return ok;
-}
-
 bool wic_encode_png_memory(const ImageView& img, std::vector<std::uint8_t>& out) {
     out.clear();
     if (!img.valid())
@@ -616,6 +603,34 @@ CombatHudSnapshot analyze_combat_hud(const ImageView& frame) {
     return snap;
 }
 
+
+double calculate_color_percentage(const ImageView& frame, RectI roi,
+                                  std::uint8_t r_min, std::uint8_t r_max,
+                                  std::uint8_t g_min, std::uint8_t g_max,
+                                  std::uint8_t b_min, std::uint8_t b_max) noexcept {
+    if (!frame.valid())
+        return 0.0;
+    ImageView sub = roi.empty() ? frame : frame.subview(roi);
+    if (!sub.valid())
+        return 0.0;
+    std::size_t matched = 0;
+    const std::size_t total = static_cast<std::size_t>(sub.width) * sub.height;
+    if (total == 0)
+        return 0.0;
+    for (int y = 0; y < sub.height; ++y) {
+        const auto* row = sub.pixels + static_cast<std::ptrdiff_t>(y) * sub.stride;
+        for (int x = 0; x < sub.width; ++x) {
+            const std::uint32_t px = row[x];
+            const std::uint8_t b = static_cast<std::uint8_t>(px & 0xFFu);
+            const std::uint8_t g = static_cast<std::uint8_t>((px >> 8) & 0xFFu);
+            const std::uint8_t r = static_cast<std::uint8_t>((px >> 16) & 0xFFu);
+            if (r >= r_min && r <= r_max && g >= g_min && g <= g_max && b >= b_min && b <= b_max)
+                ++matched;
+        }
+    }
+    return static_cast<double>(matched) / static_cast<double>(total);
+}
+
 void apply_uid_privacy_mask(FrameBuffer& frame) {
     if (frame.empty())
         return;
@@ -626,34 +641,6 @@ void apply_uid_privacy_mask(FrameBuffer& frame) {
             row[x] = 0xFF161616u;
         }
     }
-}
-
-std::uint64_t compute_dhash64(const ImageView& img) noexcept {
-    if (!img.valid())
-        return 0;
-    std::uint8_t grid[8][9]{};
-    for (int gy = 0; gy < 8; ++gy) {
-        int sy = std::clamp((gy * img.height + img.height / 2) / 8, 0, img.height - 1);
-        const auto* row = img.pixels + static_cast<std::ptrdiff_t>(sy) * img.stride;
-        for (int gx = 0; gx < 9; ++gx) {
-            int sx = std::clamp((gx * img.width + img.width / 2) / 9, 0, img.width - 1);
-            grid[gy][gx] = pixel_luma(row[sx]);
-        }
-    }
-    std::uint64_t h = 0;
-    int bit = 0;
-    for (int gy = 0; gy < 8; ++gy) {
-        for (int gx = 0; gx < 8; ++gx) {
-            if (grid[gy][gx] > grid[gy][gx + 1])
-                h |= (1ULL << bit);
-            ++bit;
-        }
-    }
-    return h;
-}
-
-int hamming_distance64(std::uint64_t a, std::uint64_t b) noexcept {
-    return static_cast<int>(__popcnt64(a ^ b));
 }
 
 double compute_frame_luma_diff(const ImageView& a, const ImageView& b) noexcept {
@@ -701,8 +688,6 @@ bool TemplateBank::init(const PakArchive& pak) {
         TemplateMeta m;
         m.key = k;
         m.category = obj.get("category").as_string();
-        m.x = static_cast<int>(obj.get("x").as_int());
-        m.y = static_cast<int>(obj.get("y").as_int());
         m.w = static_cast<int>(obj.get("w").as_int());
         m.h = static_cast<int>(obj.get("h").as_int());
         m.ref_w = static_cast<int>(obj.get("ref_w").as_int(1920));
@@ -843,6 +828,181 @@ MatchHit TemplateBank::find_one(const ImageView& frame, std::string_view templat
             break;
     }
     return best;
+}
+
+
+MatchHit TemplateBank::find_in_roi(const ImageView& frame, std::string_view template_name, RectI custom_roi,
+                                   double threshold) {
+    MatchHit best;
+    if (!frame.valid())
+        return best;
+
+    std::vector<std::string> candidates;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::string base(template_name);
+        if (metas_.contains(base))
+            candidates.push_back(base);
+        for (int v = 2; v <= 8; ++v) {
+            std::string vk = base + "__v" + std::to_string(v);
+            if (metas_.contains(vk))
+                candidates.push_back(std::move(vk));
+            else
+                break;
+        }
+    }
+
+    for (const auto& key : candidates) {
+        const TemplateMeta* m = meta(key);
+        const FrameBuffer* raw_tpl = get_image(key);
+        if (!m || !raw_tpl || raw_tpl->empty())
+            continue;
+
+        ImageView needle_view = raw_tpl->view();
+        if (frame.width != m->ref_w && m->ref_w > 0) {
+            const double scale = static_cast<double>(frame.width) / m->ref_w;
+            int sw = std::max(4, static_cast<int>(std::llround(raw_tpl->width * scale)));
+            int sh = std::max(4, static_cast<int>(std::llround(raw_tpl->height * scale)));
+            std::string skey = key + "@" + std::to_string(sw) + "x" + std::to_string(sh);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (scaled_cache_.size() >= 64)
+                scaled_cache_.clear();
+            auto sit = scaled_cache_.find(skey);
+            if (sit == scaled_cache_.end())
+                sit = scaled_cache_.emplace(std::move(skey), resize_bilinear(raw_tpl->view(), sw, sh)).first;
+            needle_view = sit->second.view();
+        }
+
+        MatchHit hit = match_template_zncc_avx2(frame, needle_view, threshold, custom_roi);
+        hit.name = m->category;
+        if (hit.score > best.score)
+            best = std::move(hit);
+        if (best.found)
+            break;
+    }
+    return best;
+}
+
+std::vector<MatchHit> TemplateBank::find_all(const ImageView& frame, std::string_view template_name,
+                                             RectI custom_roi, double threshold, int max_hits) {
+    std::vector<MatchHit> results;
+    if (!frame.valid() || max_hits <= 0)
+        return results;
+
+    ImageView sub = custom_roi.empty() ? frame : frame.subview(custom_roi);
+    if (!sub.valid())
+        return results;
+    const int base_x = custom_roi.empty() ? 0 : std::clamp(custom_roi.x, 0, frame.width);
+    const int base_y = custom_roi.empty() ? 0 : std::clamp(custom_roi.y, 0, frame.height);
+
+    std::vector<float> hay_luma(static_cast<std::size_t>(sub.width) * sub.height);
+    for (int y = 0; y < sub.height; ++y) {
+        const auto* srow = sub.pixels + static_cast<std::ptrdiff_t>(y) * sub.stride;
+        float* drow = hay_luma.data() + static_cast<std::size_t>(y) * sub.width;
+        for (int x = 0; x < sub.width; ++x)
+            drow[x] = static_cast<float>(pixel_luma(srow[x]));
+    }
+
+    std::vector<std::string> candidates;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::string base(template_name);
+        if (metas_.contains(base))
+            candidates.push_back(base);
+        for (int v = 2; v <= 8; ++v) {
+            std::string vk = base + "__v" + std::to_string(v);
+            if (metas_.contains(vk))
+                candidates.push_back(std::move(vk));
+            else
+                break;
+        }
+    }
+
+    std::vector<MatchHit> raw_peaks;
+    for (const auto& key : candidates) {
+        const TemplateMeta* m = meta(key);
+        const FrameBuffer* raw_tpl = get_image(key);
+        if (!m || !raw_tpl || raw_tpl->empty())
+            continue;
+
+        ImageView needle_view = raw_tpl->view();
+        if (frame.width != m->ref_w && m->ref_w > 0) {
+            const double scale = static_cast<double>(frame.width) / m->ref_w;
+            int sw = std::max(4, static_cast<int>(std::llround(raw_tpl->width * scale)));
+            int sh = std::max(4, static_cast<int>(std::llround(raw_tpl->height * scale)));
+            std::string skey = key + "@" + std::to_string(sw) + "x" + std::to_string(sh);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (scaled_cache_.size() >= 64)
+                scaled_cache_.clear();
+            auto sit = scaled_cache_.find(skey);
+            if (sit == scaled_cache_.end())
+                sit = scaled_cache_.emplace(std::move(skey), resize_bilinear(raw_tpl->view(), sw, sh)).first;
+            needle_view = sit->second.view();
+        }
+
+        if (sub.width < needle_view.width || sub.height < needle_view.height)
+            continue;
+        PreparedNeedle pn = prepare_needle(needle_view);
+        if (pn.norm <= 1e-5f)
+            continue;
+
+        const int max_x = sub.width - needle_view.width;
+        const int max_y = sub.height - needle_view.height;
+        const int step = (max_x * max_y > 4096 && needle_view.width >= 12 && needle_view.height >= 12) ? 2 : 1;
+
+        for (int y = 0; y <= max_y; y += step) {
+            for (int x = 0; x <= max_x; x += step) {
+                double sc = zncc_at_avx2(hay_luma.data(), sub.width, x, y, pn);
+                if (sc >= threshold - (step > 1 ? 0.06 : 0.0)) {
+                    int bx = x, by = y;
+                    double bsc = sc;
+                    if (step > 1) {
+                        for (int ry = std::max(0, y - 1); ry <= std::min(max_y, y + 1); ++ry) {
+                            for (int rx = std::max(0, x - 1); rx <= std::min(max_x, x + 1); ++rx) {
+                                double rsc = zncc_at_avx2(hay_luma.data(), sub.width, rx, ry, pn);
+                                if (rsc > bsc) { bsc = rsc; bx = rx; by = ry; }
+                            }
+                        }
+                    }
+                    if (bsc >= threshold) {
+                        raw_peaks.push_back({true, m->category,
+                                             {base_x + bx, base_y + by, needle_view.width, needle_view.height},
+                                             bsc});
+                    }
+                }
+            }
+        }
+    }
+
+    // Greedy Non-Maximum Suppression (highest ZNCC score first)
+    std::sort(raw_peaks.begin(), raw_peaks.end(), [](const MatchHit& a, const MatchHit& b) {
+        return a.score > b.score;
+    });
+    for (const auto& cand : raw_peaks) {
+        if (static_cast<int>(results.size()) >= max_hits)
+            break;
+        bool overlaps = false;
+        for (const auto& kept : results) {
+            int dx = std::abs(cand.box.cx() - kept.box.cx());
+            int dy = std::abs(cand.box.cy() - kept.box.cy());
+            int rx = std::max(6, (cand.box.w + kept.box.w) / 3);
+            int ry = std::max(6, (cand.box.h + kept.box.h) / 3);
+            if (dx < rx && dy < ry) {
+                overlaps = true;
+                break;
+            }
+        }
+        if (!overlaps)
+            results.push_back(cand);
+    }
+
+    std::sort(results.begin(), results.end(), [](const MatchHit& a, const MatchHit& b) {
+        int tol = std::max(8, std::min(a.box.h, b.box.h) / 2);
+        if (std::abs(a.box.y - b.box.y) > tol)
+            return a.box.y < b.box.y;
+        return a.box.x < b.box.x;
+    });
+    return results;
 }
 
 } // namespace okef

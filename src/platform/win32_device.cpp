@@ -4,6 +4,16 @@
 #include <bcrypt.h>
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <tlhelp32.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.foundation.h>
+#include <windows.graphics.capture.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <cctype>
@@ -120,6 +130,388 @@ bool run_process_capture(const std::wstring& cmdline, std::string& stdout_utf8, 
 }
 
 } // namespace
+
+
+struct Win32Device::WgcState {
+    using ComPtrDev = Microsoft::WRL::ComPtr<ID3D11Device>;
+    using ComPtrCtx = Microsoft::WRL::ComPtr<ID3D11DeviceContext>;
+    using ComPtrWinrtDev = Microsoft::WRL::ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>;
+    using ComPtrItem = Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>;
+    using ComPtrPool = Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool>;
+    using ComPtrSession = Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession>;
+    using ComPtrTex = Microsoft::WRL::ComPtr<ID3D11Texture2D>;
+
+    HWND hwnd{nullptr};
+    int pool_w{0};
+    int pool_h{0};
+    ComPtrDev d3d_dev;
+    ComPtrCtx d3d_ctx;
+    ComPtrWinrtDev winrt_dev;
+    ComPtrItem item;
+    ComPtrPool pool;
+    ComPtrSession session;
+    ComPtrTex staging_tex;
+    int staging_w{0};
+    int staging_h{0};
+    FrameBuffer last_frame;
+
+    static void close_inspectable(IInspectable* obj) noexcept {
+        if (!obj)
+            return;
+        Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IClosable> closable;
+        if (SUCCEEDED(obj->QueryInterface(IID_PPV_ARGS(&closable))) && closable)
+            closable->Close();
+    }
+
+    void close_session() noexcept {
+        close_inspectable(session.Get());
+        session.Reset();
+        close_inspectable(pool.Get());
+        pool.Reset();
+        item.Reset();
+        staging_tex.Reset();
+        staging_w = 0;
+        staging_h = 0;
+        pool_w = 0;
+        pool_h = 0;
+        hwnd = nullptr;
+        last_frame = FrameBuffer{};
+    }
+
+    ~WgcState() {
+        close_session();
+    }
+};
+
+namespace {
+
+struct CombaseWinrtApi {
+    using PfnRoInitialize = HRESULT(WINAPI*)(RO_INIT_TYPE);
+    using PfnRoGetActivationFactory = HRESULT(WINAPI*)(HSTRING, REFIID, void**);
+    using PfnWindowsCreateStringReference = HRESULT(WINAPI*)(PCWSTR, UINT32, HSTRING_HEADER*, HSTRING*);
+
+    PfnRoInitialize ro_init{nullptr};
+    PfnRoGetActivationFactory get_factory{nullptr};
+    PfnWindowsCreateStringReference create_hstr_ref{nullptr};
+    bool ok{false};
+
+    static const CombaseWinrtApi& instance() {
+        static CombaseWinrtApi api = [] {
+            CombaseWinrtApi a{};
+            HMODULE mod = GetModuleHandleW(L"combase.dll");
+            if (!mod)
+                mod = LoadLibraryW(L"combase.dll");
+            if (mod) {
+                a.ro_init = reinterpret_cast<PfnRoInitialize>(GetProcAddress(mod, "RoInitialize"));
+                a.get_factory = reinterpret_cast<PfnRoGetActivationFactory>(GetProcAddress(mod, "RoGetActivationFactory"));
+                a.create_hstr_ref = reinterpret_cast<PfnWindowsCreateStringReference>(
+                    GetProcAddress(mod, "WindowsCreateStringReference"));
+                a.ok = (a.ro_init && a.get_factory && a.create_hstr_ref);
+            }
+            return a;
+        }();
+        return api;
+    }
+
+    HRESULT get_activation_factory(const wchar_t* runtime_class, REFIID iid, void** out) const noexcept {
+        if (!ok)
+            return E_NOTIMPL;
+        HSTRING_HEADER hdr{};
+        HSTRING hstr = nullptr;
+        HRESULT hr = create_hstr_ref(runtime_class, static_cast<UINT32>(std::wcslen(runtime_class)), &hdr, &hstr);
+        if (FAILED(hr))
+            return hr;
+        return get_factory(hstr, iid, out);
+    }
+};
+
+} // namespace
+
+Win32Device::Win32Device() : wgc_(std::make_unique<WgcState>()) {}
+
+Win32Device::~Win32Device() {
+    release_wgc();
+}
+
+void Win32Device::release_wgc() noexcept {
+    std::lock_guard<std::mutex> lk(wgc_mutex_);
+    if (wgc_)
+        wgc_->close_session();
+}
+
+bool Win32Device::capture_wgc_window(HWND hwnd, int client_w, int client_h, FrameBuffer& out, std::string* err) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || client_w <= 0 || client_h <= 0) {
+        if (err) *err = "WGC 目标窗口无效或处于最小化状态";
+        return false;
+    }
+
+    const auto& winrt_api = CombaseWinrtApi::instance();
+    if (!winrt_api.ok) {
+        if (err) *err = "当前系统不支持 WinRT combase 接口";
+        return false;
+    }
+    winrt_api.ro_init(RO_INIT_MULTITHREADED);
+
+    std::lock_guard<std::mutex> lk(wgc_mutex_);
+    if (!wgc_)
+        wgc_ = std::make_unique<WgcState>();
+
+    if (!wgc_->d3d_dev || !wgc_->winrt_dev) {
+        wgc_->close_session();
+        wgc_->d3d_dev.Reset();
+        wgc_->d3d_ctx.Reset();
+        wgc_->winrt_dev.Reset();
+
+        D3D_FEATURE_LEVEL fls[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+        D3D_FEATURE_LEVEL fl_out{};
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, fls, 3,
+                                       D3D11_SDK_VERSION, &wgc_->d3d_dev, &fl_out, &wgc_->d3d_ctx);
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, fls, 3,
+                                   D3D11_SDK_VERSION, &wgc_->d3d_dev, &fl_out, &wgc_->d3d_ctx);
+        }
+        if (FAILED(hr) || !wgc_->d3d_dev) {
+            if (err) *err = "WGC D3D11CreateDevice 失败";
+            return false;
+        }
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
+        Microsoft::WRL::ComPtr<IInspectable> insp_dev;
+        if (FAILED(wgc_->d3d_dev.As(&dxgi_dev)) ||
+            FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgi_dev.Get(), &insp_dev)) ||
+            FAILED(insp_dev.As(&wgc_->winrt_dev))) {
+            if (err) *err = "WGC CreateDirect3D11DeviceFromDXGIDevice 失败";
+            return false;
+        }
+    }
+
+    if (wgc_->hwnd != hwnd || !wgc_->pool || !wgc_->session) {
+        wgc_->close_session();
+
+        Microsoft::WRL::ComPtr<IGraphicsCaptureItemInterop> interop;
+        HRESULT hr = winrt_api.get_activation_factory(
+            L"Windows.Graphics.Capture.GraphicsCaptureItem",
+            __uuidof(IGraphicsCaptureItemInterop),
+            reinterpret_cast<void**>(interop.GetAddressOf()));
+        if (FAILED(hr) || !interop) {
+            if (err) *err = "WGC IGraphicsCaptureItemInterop 获取失败";
+            return false;
+        }
+
+        hr = interop->CreateForWindow(
+            hwnd,
+            __uuidof(ABI::Windows::Graphics::Capture::IGraphicsCaptureItem),
+            reinterpret_cast<void**>(wgc_->item.GetAddressOf()));
+        if (FAILED(hr) || !wgc_->item) {
+            if (err) { char hbuf[64]{}; std::snprintf(hbuf, sizeof(hbuf), "WGC CreateForWindow 失败 (hr=0x%08lX)", static_cast<unsigned long>(hr)); *err = hbuf; }
+            return false;
+        }
+
+        ABI::Windows::Graphics::SizeInt32 item_sz{};
+        if (FAILED(wgc_->item->get_Size(&item_sz)) || item_sz.Width <= 0 || item_sz.Height <= 0) {
+            wgc_->close_session();
+            if (err) *err = "WGC GraphicsCaptureItem 尺寸无效";
+            return false;
+        }
+
+        Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2> pool_statics;
+        hr = winrt_api.get_activation_factory(
+            L"Windows.Graphics.Capture.Direct3D11CaptureFramePool",
+            __uuidof(ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2),
+            reinterpret_cast<void**>(pool_statics.GetAddressOf()));
+        if (FAILED(hr) || !pool_statics) {
+            wgc_->close_session();
+            if (err) *err = "WGC IDirect3D11CaptureFramePoolStatics2 不支持";
+            return false;
+        }
+
+        hr = pool_statics->CreateFreeThreaded(
+            wgc_->winrt_dev.Get(),
+            ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+            2,
+            item_sz,
+            &wgc_->pool);
+        if (FAILED(hr) || !wgc_->pool) {
+            wgc_->close_session();
+            if (err) *err = "WGC CreateFreeThreaded 帧池创建失败";
+            return false;
+        }
+
+        hr = wgc_->pool->CreateCaptureSession(wgc_->item.Get(), &wgc_->session);
+        if (FAILED(hr) || !wgc_->session) {
+            wgc_->close_session();
+            if (err) *err = "WGC CreateCaptureSession 失败";
+            return false;
+        }
+
+        Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2> s2;
+        if (SUCCEEDED(wgc_->session.As(&s2)) && s2)
+            s2->put_IsCursorCaptureEnabled(0);
+        Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession3> s3;
+        if (SUCCEEDED(wgc_->session.As(&s3)) && s3)
+            s3->put_IsBorderRequired(0);
+
+        if (FAILED(wgc_->session->StartCapture())) {
+            wgc_->close_session();
+            if (err) *err = "WGC StartCapture 启动失败";
+            return false;
+        }
+        wgc_->hwnd = hwnd;
+        wgc_->pool_w = item_sz.Width;
+        wgc_->pool_h = item_sz.Height;
+    }
+
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> latest;
+    const int max_polls = wgc_->last_frame.empty() ? 15 : 1;
+    for (int attempt = 0; attempt < max_polls; ++attempt) {
+        while (true) {
+            Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> next_f;
+            if (FAILED(wgc_->pool->TryGetNextFrame(&next_f)) || !next_f)
+                break;
+            if (latest)
+                WgcState::close_inspectable(latest.Get());
+            latest = std::move(next_f);
+        }
+        if (latest)
+            break;
+        if (attempt + 1 < max_polls)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    if (!latest) {
+        if (!wgc_->last_frame.empty() && wgc_->last_frame.width == client_w && wgc_->last_frame.height == client_h) {
+            out = wgc_->last_frame;
+            return true;
+        }
+        if (err) *err = "WGC 尚未收到首帧 DWM 缓冲";
+        return false;
+    }
+
+    ABI::Windows::Graphics::SizeInt32 content_sz{};
+    latest->get_ContentSize(&content_sz);
+
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface> surf;
+    HRESULT hr = latest->get_Surface(&surf);
+    Microsoft::WRL::ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> dxgi_access;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> src_tex;
+    if (FAILED(hr) || !surf || FAILED(surf.As(&dxgi_access)) ||
+        FAILED(dxgi_access->GetInterface(IID_PPV_ARGS(&src_tex))) || !src_tex) {
+        WgcState::close_inspectable(latest.Get());
+        if (err) *err = "WGC 提取 ID3D11Texture2D 失败";
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC tdesc{};
+    src_tex->GetDesc(&tdesc);
+
+    RECT dwm_rc{};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &dwm_rc, sizeof(dwm_rc))))
+        GetWindowRect(hwnd, &dwm_rc);
+    POINT cli_pt{0, 0};
+    ClientToScreen(hwnd, &cli_pt);
+
+    int off_x = std::clamp(static_cast<int>(cli_pt.x - dwm_rc.left), 0, std::max(0, static_cast<int>(tdesc.Width) - 1));
+    int off_y = std::clamp(static_cast<int>(cli_pt.y - dwm_rc.top), 0, std::max(0, static_cast<int>(tdesc.Height) - 1));
+    int copy_w = std::min(client_w, static_cast<int>(tdesc.Width) - off_x);
+    int copy_h = std::min(client_h, static_cast<int>(tdesc.Height) - off_y);
+    if (copy_w <= 0 || copy_h <= 0) {
+        WgcState::close_inspectable(latest.Get());
+        if (err) *err = "WGC 客户区裁剪尺寸越界";
+        return false;
+    }
+
+    if (!wgc_->staging_tex || wgc_->staging_w != copy_w || wgc_->staging_h != copy_h) {
+        wgc_->staging_tex.Reset();
+        D3D11_TEXTURE2D_DESC sdesc{};
+        sdesc.Width = static_cast<UINT>(copy_w);
+        sdesc.Height = static_cast<UINT>(copy_h);
+        sdesc.MipLevels = 1;
+        sdesc.ArraySize = 1;
+        sdesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sdesc.SampleDesc.Count = 1;
+        sdesc.Usage = D3D11_USAGE_STAGING;
+        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(wgc_->d3d_dev->CreateTexture2D(&sdesc, nullptr, &wgc_->staging_tex)) || !wgc_->staging_tex) {
+            WgcState::close_inspectable(latest.Get());
+            if (err) *err = "WGC 创建 CPU Staging 纹理失败";
+            return false;
+        }
+        wgc_->staging_w = copy_w;
+        wgc_->staging_h = copy_h;
+    }
+
+    D3D11_BOX src_box{};
+    src_box.left = static_cast<UINT>(off_x);
+    src_box.top = static_cast<UINT>(off_y);
+    src_box.front = 0;
+    src_box.right = static_cast<UINT>(off_x + copy_w);
+    src_box.bottom = static_cast<UINT>(off_y + copy_h);
+    src_box.back = 1;
+    wgc_->d3d_ctx->CopySubresourceRegion(wgc_->staging_tex.Get(), 0, 0, 0, 0, src_tex.Get(), 0, &src_box);
+
+    src_tex.Reset();
+    dxgi_access.Reset();
+    surf.Reset();
+    WgcState::close_inspectable(latest.Get());
+    latest.Reset();
+
+    if (content_sz.Width > 0 && content_sz.Height > 0 &&
+        (content_sz.Width != wgc_->pool_w || content_sz.Height != wgc_->pool_h)) {
+        if (SUCCEEDED(wgc_->pool->Recreate(
+                wgc_->winrt_dev.Get(),
+                ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                2,
+                content_sz))) {
+            wgc_->pool_w = content_sz.Width;
+            wgc_->pool_h = content_sz.Height;
+        }
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(wgc_->d3d_ctx->Map(wgc_->staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+        if (err) *err = "WGC Staging Map 读取失败";
+        return false;
+    }
+
+    FrameBuffer captured;
+    captured.allocate(client_w, client_h, 0xFF000000u);
+    for (int y = 0; y < copy_h; ++y) {
+        const auto* srow = reinterpret_cast<const std::uint8_t*>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch;
+        auto* drow = captured.pixels.data() + static_cast<std::size_t>(y) * client_w;
+        std::memcpy(drow, srow, static_cast<std::size_t>(copy_w) * 4);
+        for (int x = 0; x < copy_w; ++x)
+            drow[x] |= 0xFF000000u;
+    }
+    wgc_->d3d_ctx->Unmap(wgc_->staging_tex.Get(), 0);
+
+    wgc_->last_frame = captured;
+    out = std::move(captured);
+    return true;
+}
+
+bool Win32Device::close_game(bool force_kill) {
+    release_wgc();
+    GameWindowInfo info = refresh_game_window();
+    if (!info.hwnd && info.pid == 0)
+        return true;
+    if (info.hwnd && !force_kill) {
+        PostMessageW(info.hwnd, WM_CLOSE, 0, 0);
+        for (int i = 0; i < 35; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!IsWindow(info.hwnd))
+                return true;
+        }
+    }
+    if (info.pid != 0) {
+        if (HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, info.pid)) {
+            TerminateProcess(hp, 0);
+            WaitForSingleObject(hp, 2000);
+            CloseHandle(hp);
+            return true;
+        }
+    }
+    return false;
+}
 
 GameWindowInfo Win32Device::refresh_game_window() {
     struct SearchCtx {
@@ -305,7 +697,14 @@ bool Win32Device::capture_frame(FrameBuffer& out, std::string* err) {
         return false;
     }
     bool ok = false;
-    if (capture_backend_ == CaptureBackend::BitBlt) {
+    if (capture_backend_ == CaptureBackend::Wgc) {
+        if (!info.is_minimized)
+            ok = capture_wgc_window(info.hwnd, info.client_w, info.client_h, out, err);
+        if (!ok)
+            ok = capture_print_window(info.hwnd, info.client_w, info.client_h, out);
+        if (!ok)
+            ok = capture_bitblt(info.hwnd, info.client_w, info.client_h, out);
+    } else if (capture_backend_ == CaptureBackend::BitBlt) {
         ok = capture_bitblt(info.hwnd, info.client_w, info.client_h, out);
     } else {
         ok = capture_print_window(info.hwnd, info.client_w, info.client_h, out);
@@ -401,6 +800,180 @@ bool Win32Device::click_norm(double nx, double ny, int button, int hold_ms) {
     return click(cx, cy, button, hold_ms);
 }
 
+
+bool Win32Device::click_with_modifier(WORD mod_vk, int client_x, int client_y, int button, int hold_ms) {
+    GameWindowInfo info = current_window();
+    if (!info.connected())
+        info = refresh_game_window();
+    if (!info.connected())
+        return false;
+
+    const bool is_ctrl = (mod_vk == VK_CONTROL || mod_vk == VK_LCONTROL || mod_vk == VK_RCONTROL);
+    const bool is_shift = (mod_vk == VK_SHIFT || mod_vk == VK_LSHIFT || mod_vk == VK_RSHIFT);
+    const bool is_alt = (mod_vk == VK_MENU || mod_vk == VK_LMENU || mod_vk == VK_RMENU);
+    UINT sc = MapVirtualKeyW(mod_vk, MAPVK_VK_TO_VSC);
+
+    if (interaction_backend_ == InteractionBackend::PostMessageBg) {
+        LPARAM lp = MAKELPARAM(client_x, client_y);
+        UINT down_msg = (button == 1) ? WM_RBUTTONDOWN : (button == 2 ? WM_MBUTTONDOWN : WM_LBUTTONDOWN);
+        UINT up_msg = (button == 1) ? WM_RBUTTONUP : (button == 2 ? WM_MBUTTONUP : WM_LBUTTONUP);
+        WPARAM wp = (button == 1) ? MK_RBUTTON : (button == 2 ? MK_MBUTTON : MK_LBUTTON);
+        if (is_ctrl) wp |= MK_CONTROL;
+        if (is_shift) wp |= MK_SHIFT;
+
+        PostMessageW(info.hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+        if (is_alt)
+            PostMessageW(info.hwnd, WM_SYSKEYDOWN, VK_MENU, 1 | (sc << 16) | (1u << 29));
+        else if (mod_vk)
+            PostMessageW(info.hwnd, WM_KEYDOWN, mod_vk, 1 | (sc << 16));
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        PostMessageW(info.hwnd, WM_MOUSEMOVE, is_ctrl ? MK_CONTROL : 0, lp);
+        PostMessageW(info.hwnd, down_msg, wp, lp);
+        if (hold_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+        PostMessageW(info.hwnd, up_msg, is_ctrl ? MK_CONTROL : 0, lp);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+        if (is_alt)
+            PostMessageW(info.hwnd, WM_SYSKEYUP, VK_MENU, 1 | (sc << 16) | (3u << 30));
+        else if (mod_vk)
+            PostMessageW(info.hwnd, WM_KEYUP, mod_vk, 1 | (sc << 16) | (3u << 30));
+        return true;
+    }
+
+    INPUT kd{};
+    kd.type = INPUT_KEYBOARD;
+    kd.ki.wVk = mod_vk;
+    kd.ki.wScan = static_cast<WORD>(sc);
+    if (mod_vk)
+        SendInput(1, &kd, sizeof(INPUT));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    bool ok = click(client_x, client_y, button, hold_ms);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    if (mod_vk) {
+        kd.ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(1, &kd, sizeof(INPUT));
+    }
+    return ok;
+}
+
+bool Win32Device::drag_scan_area(NormBox area, int rows, int row_duration_ms) {
+    GameWindowInfo info = current_window();
+    if (!info.connected())
+        info = refresh_game_window();
+    if (!info.connected())
+        return false;
+    RectI px = area.to_pixels(info.client_w, info.client_h);
+    if (px.empty())
+        return false;
+    int rcount = std::max(2, rows);
+    for (int r = 0; r < rcount; ++r) {
+        int y = px.y + (px.h * r) / std::max(1, rcount - 1);
+        int x0 = (r % 2 == 0) ? px.x : px.right() - 1;
+        int x1 = (r % 2 == 0) ? px.right() - 1 : px.x;
+        if (!drag_client(x0, y, x1, y, row_duration_ms))
+            return false;
+    }
+    return true;
+}
+
+bool Win32Device::is_process_running(std::wstring_view exe_name) {
+    if (exe_name.empty())
+        return false;
+    std::wstring target = to_lower_w(std::wstring(exe_name));
+    auto slash = target.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        target = target.substr(slash + 1);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (to_lower_w(pe.szExeFile) == target) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+bool Win32Device::run_external_command(std::string_view cmd, std::string_view work_dir, bool wait_exit,
+                                       bool skip_if_running, std::string* err) {
+    std::string trimmed(cmd);
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
+    while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) trimmed.pop_back();
+    if (trimmed.empty())
+        return true;
+
+    if (skip_if_running) {
+        std::wstring wcmd = utf8_to_wide(trimmed);
+        std::wstring first_tok;
+        if (!wcmd.empty() && wcmd.front() == L'"') {
+            auto endq = wcmd.find(L'"', 1);
+            first_tok = (endq != std::wstring::npos) ? wcmd.substr(1, endq - 1) : wcmd.substr(1);
+        } else {
+            auto sp = wcmd.find(L' ');
+            first_tok = (sp != std::wstring::npos) ? wcmd.substr(0, sp) : wcmd;
+        }
+        if (!first_tok.empty() && is_process_running(first_tok))
+            return true;
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring full_cmd = L"cmd.exe /d /c " + utf8_to_wide(trimmed);
+    std::wstring wdir = utf8_to_wide(work_dir);
+    BOOL ok = CreateProcessW(nullptr, full_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                             wdir.empty() ? nullptr : wdir.c_str(), &si, &pi);
+    if (!ok) {
+        if (err) *err = "外部命令启动失败: " + trimmed;
+        return false;
+    }
+    if (wait_exit)
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool Win32Device::execute_post_action(std::string_view action_zh, Win32Device& dev, std::string* err) {
+    if (action_zh.empty() || action_zh == "保持待机")
+        return true;
+    if (action_zh == "关闭游戏") {
+        return dev.close_game(false);
+    }
+    if (action_zh == "关闭游戏并退出") {
+        dev.close_game(false);
+        PostQuitMessage(0);
+        return true;
+    }
+    if (action_zh == "退出程序") {
+        PostQuitMessage(0);
+        return true;
+    }
+    if (action_zh == "系统休眠") {
+        std::string out;
+        bool ok = run_process_capture(L"shutdown.exe /h", out, 5000);
+        if (!ok && err) *err = out;
+        return ok;
+    }
+    if (action_zh == "系统关机") {
+        std::string out;
+        bool ok = run_process_capture(LR"(shutdown.exe /s /t 60 /c "OK-EF Lite 一条龙已完成，将在 60 秒后关机")", out, 5000);
+        if (!ok && err) *err = out;
+        return ok;
+    }
+    return true;
+}
+
 bool Win32Device::drag_client(int x0, int y0, int x1, int y1, int duration_ms) {
     GameWindowInfo info = current_window();
     if (!info.connected())
@@ -434,6 +1007,76 @@ bool Win32Device::drag_client(int x0, int y0, int x1, int y1, int duration_ms) {
     INPUT up{}; up.type = INPUT_MOUSE; up.mi.dwFlags = MOUSEEVENTF_LEFTUP;
     SendInput(1, &up, sizeof(INPUT));
     return true;
+}
+
+bool Win32Device::move_cursor_smooth(double nx0, double ny0, double nx1, double ny1, int duration_ms) {
+    GameWindowInfo info = refresh_game_window();
+    if (!info.connected())
+        return false;
+    bring_to_front();
+    POINT p0{static_cast<int>(std::llround(nx0 * info.client_w)), static_cast<int>(std::llround(ny0 * info.client_h))};
+    POINT p1{static_cast<int>(std::llround(nx1 * info.client_w)), static_cast<int>(std::llround(ny1 * info.client_h))};
+    ClientToScreen(info.hwnd, &p0);
+    ClientToScreen(info.hwnd, &p1);
+    const int steps = std::max(8, duration_ms / 15);
+    for (int i = 0; i <= steps; ++i) {
+        SetCursorPos(p0.x + (p1.x - p0.x) * i / steps, p0.y + (p1.y - p0.y) * i / steps);
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::max(1, duration_ms / steps)));
+    }
+    return true;
+}
+
+bool Win32Device::drag_norm_fg(double nx0, double ny0, double nx1, double ny1, int duration_ms) {
+    GameWindowInfo info = refresh_game_window();
+    if (!info.connected())
+        return false;
+    bring_to_front();
+    POINT p0{static_cast<int>(std::llround(nx0 * info.client_w)), static_cast<int>(std::llround(ny0 * info.client_h))};
+    POINT p1{static_cast<int>(std::llround(nx1 * info.client_w)), static_cast<int>(std::llround(ny1 * info.client_h))};
+    ClientToScreen(info.hwnd, &p0);
+    ClientToScreen(info.hwnd, &p1);
+    SetCursorPos(p0.x, p0.y);
+    INPUT down{}; down.type = INPUT_MOUSE; down.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    SendInput(1, &down, sizeof(INPUT));
+    const int steps = std::max(8, duration_ms / 15);
+    for (int i = 1; i <= steps; ++i) {
+        SetCursorPos(p0.x + (p1.x - p0.x) * i / steps, p0.y + (p1.y - p0.y) * i / steps);
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::max(1, duration_ms / steps)));
+    }
+    INPUT up{}; up.type = INPUT_MOUSE; up.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &up, sizeof(INPUT));
+    return true;
+}
+
+bool Win32Device::move_mouse_delta(int dx, int dy, bool activate, int steps, int step_delay_ms) {
+    if (activate)
+        bring_to_front();
+    if (dx == 0 && dy == 0)
+        return true;
+    const int sc = std::max(1, steps);
+    int prev_x = 0, prev_y = 0;
+    for (int i = 1; i <= sc; ++i) {
+        int tx = (dx * i) / sc;
+        int ty = (dy * i) / sc;
+        INPUT mv{};
+        mv.type = INPUT_MOUSE;
+        mv.mi.dx = tx - prev_x;
+        mv.mi.dy = ty - prev_y;
+        mv.mi.dwFlags = MOUSEEVENTF_MOVE;
+        SendInput(1, &mv, sizeof(INPUT));
+        prev_x = tx;
+        prev_y = ty;
+        if (step_delay_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(step_delay_ms));
+    }
+    return true;
+}
+
+bool Win32Device::is_key_down_async(std::string_view key_name) noexcept {
+    WORD vk = parse_vk(key_name);
+    if (!vk)
+        return false;
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
 bool Win32Device::scroll_client(int client_x, int client_y, int wheel_delta) {
@@ -641,19 +1284,21 @@ bool Win32Device::fetch_official_ziplines(std::string_view content_token, std::s
 
 PosePacket Win32Device::poll_experimental_pose(int port) {
     PosePacket pkt;
+    pkt.health_state = "backend_down";
     HINTERNET hSession = WinHttpOpen(L"OK-EF-Lite-Pose/2.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return pkt;
     WinHttpSetTimeouts(hSession, 150, 150, 150, 150);
     HINTERNET hConnect = WinHttpConnect(hSession, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0);
-    if (hConnect) {
-        HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", L"/pose", nullptr, WINHTTP_NO_REFERER,
+    auto http_get = [&](const wchar_t* path) -> std::string {
+        std::string body;
+        if (!hConnect) return body;
+        HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", path, nullptr, WINHTTP_NO_REFERER,
                                             WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
         if (hReq) {
             if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(hReq, nullptr)) {
-                std::string body;
                 DWORD avail = 0;
                 while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
                     std::string chunk(avail, '\0');
@@ -663,24 +1308,108 @@ PosePacket Win32Device::poll_experimental_pose(int port) {
                         body += chunk;
                     }
                 }
-                JsonVal j = JsonVal::parse_or_null(body);
-                if (j.is_object() && j.contains("x")) {
-                    pkt.valid = true;
-                    pkt.map_id = j.get("mapId").as_string();
-                    pkt.x = j.get("x").as_number();
-                    pkt.y = j.get("y").as_number();
-                    pkt.z = j.get("z").as_number();
-                    pkt.heading_deg = j.get("heading").as_number();
-                }
             }
             WinHttpCloseHandle(hReq);
         }
-        WinHttpCloseHandle(hConnect);
+        return body;
+    };
+
+    // 1. Primary: endfield-capture-backend /api/state contract
+    std::string state_body = http_get(L"/api/state");
+    if (!state_body.empty()) {
+        JsonVal st = JsonVal::parse_or_null(state_body);
+        if (st.is_object()) {
+            const double now_unix = static_cast<double>(std::time(nullptr));
+            const JsonVal& flows = st.get("flows");
+            if (!flows.is_array() || flows.as_array().empty()) {
+                pkt.health_state = "no_connection";
+            } else {
+                bool any_decoding = false, any_missed = false, any_pending = false;
+                for (const auto& f : flows.as_array()) {
+                    std::string fstat = f.get("status").as_string();
+                    double last_pkt = f.get("lastPacket").as_number(now_unix);
+                    if (fstat.starts_with("缺少连接起点")) { any_missed = true; continue; }
+                    if (fstat == "连接已结束" || fstat.starts_with("解码停止") || (now_unix - last_pkt > 30.0)) continue;
+                    if (fstat == "等待登录初始化") { any_pending = true; continue; }
+                    any_decoding = true;
+                }
+                pkt.health_state = any_decoding ? "decoding" : (any_missed ? "missed_handshake" : (any_pending ? "handshake_pending" : "no_connection"));
+            }
+
+            const JsonVal& last = st.get("lastPosition");
+            if (last.is_object() && last.contains("x") && last.contains("z")) {
+                pkt.x = last.get("x").as_number();
+                pkt.y = last.get("y").as_number();
+                pkt.z = last.get("z").as_number();
+                if (last.contains("yaw") && !last.get("yaw").is_null()) {
+                    pkt.has_heading = true;
+                    pkt.heading_deg = last.get("yaw").as_number();
+                }
+                pkt.speed = last.get("speed").as_number(0.0);
+                double cap_t = last.get("time").as_number(0.0);
+                pkt.age_s = (cap_t > 0.0) ? std::max(0.0, now_unix - cap_t) : 0.0;
+                pkt.flow_id = static_cast<int>(last.get("flow").as_int(-1));
+
+                // Liveness check on lastPosition.flow
+                pkt.flow_alive = true;
+                if (flows.is_array() && pkt.flow_id >= 0) {
+                    pkt.flow_alive = false;
+                    for (const auto& f : flows.as_array()) {
+                        if (static_cast<int>(f.get("id").as_int(-2)) == pkt.flow_id) {
+                            std::string fs = f.get("status").as_string();
+                            double lp = f.get("lastPacket").as_number(now_unix);
+                            bool term = (fs == "连接已结束" || fs.starts_with("解码停止") || fs.starts_with("缺少连接起点"));
+                            pkt.flow_alive = (!term && (now_unix - lp <= 30.0));
+                            break;
+                        }
+                    }
+                }
+
+                // Resolve map_id (scene table -> ws -> SCENE_MAP_NAMES)
+                std::string level_id = last.get("levelId").as_string();
+                std::string decl_map = last.get("mapId").as_string();
+                std::string ws_map = st.get("ws").get("lastPosition").get("mapId").as_string();
+                if (!level_id.empty()) {
+                    pkt.map_id = !decl_map.empty() ? decl_map : ws_map;
+                } else if (!ws_map.empty()) {
+                    pkt.map_id = ws_map;
+                } else {
+                    int scene_id = static_cast<int>(last.get("scene").as_int(0));
+                    if (scene_id == 102 || scene_id == 232)
+                        pkt.map_id = "map02";
+                }
+                pkt.valid = pkt.flow_alive && !pkt.map_id.empty();
+                if (pkt.valid)
+                    pkt.health_state = "ok";
+            }
+            if (hConnect) WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            return pkt;
+        }
     }
+
+    // 2. Fallback: lightweight /pose JSON endpoint
+    std::string pose_body = http_get(L"/pose");
+    if (!pose_body.empty()) {
+        JsonVal j = JsonVal::parse_or_null(pose_body);
+        if (j.is_object() && j.contains("x")) {
+            pkt.valid = true;
+            pkt.health_state = "ok";
+            pkt.map_id = j.get("mapId").as_string();
+            pkt.x = j.get("x").as_number();
+            pkt.y = j.get("y").as_number();
+            pkt.z = j.get("z").as_number();
+            if (j.contains("heading")) {
+                pkt.has_heading = true;
+                pkt.heading_deg = j.get("heading").as_number();
+            }
+        }
+    }
+
+    if (hConnect) WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return pkt;
 }
-
 bool Win32Device::send_smtp_notification(const JsonVal& email_cfg, std::string_view subject,
                                          std::string_view html_body, std::string* err) {
     const std::string host = email_cfg.get("SMTP服务器").as_string();
