@@ -765,10 +765,11 @@ def prepare_all_models(ef_root: Path, okap_root: Path, out_dir: Path) -> dict[st
 
 
 if __name__ == "__main__":
+    _ROOT = Path(__file__).resolve().parent.parent
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--ef-root", type=Path, default=Path(r"D:\items\project\github_project\ok-end-field-okscript3-skin"))
-    cli.add_argument("--okap-root", type=Path, default=Path(r"D:\items\project\github_project\ok-ap-lite"))
-    cli.add_argument("--out-dir", type=Path, default=Path(r"D:\items\project\github_project\ok-ef-lite\dist\models"))
+    cli.add_argument("--ef-root", type=Path, default=_ROOT.parent / "ok-end-field-okscript3-skin")
+    cli.add_argument("--okap-root", type=Path, default=_ROOT.parent / "ok-ap-lite")
+    cli.add_argument("--out-dir", type=Path, default=_ROOT / "dist" / "models")
     cli.add_argument("--input", type=Path, default=None)
     cli.add_argument("--output", type=Path, default=None)
     cli.add_argument("--quant", choices=("q8", "q4"), default="q8")

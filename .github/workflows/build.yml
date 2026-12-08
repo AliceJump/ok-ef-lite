@@ -1,0 +1,33 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-win-x64:
+    name: Windows x64 (MSVC C++20 / AVX2 / Direct2D)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile ok-ef-lite.exe & run native test suite
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Test
+
+      - name: Upload portable bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ok-ef-lite-win-x64
+          path: |
+            dist/ok-ef-lite.exe
+            dist/okef.pak
+            dist/models/*.oknn
+            README.md
+            LICENSE

@@ -1,6 +1,10 @@
 /build/
+/build.local.ps1
 /dist/logs/
 /dist/configs/
+/dist/scripts/
+/dist/plugins/
+/dist/*.json
 __pycache__/
 *.pyc
 *.tmp

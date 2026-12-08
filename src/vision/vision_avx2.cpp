@@ -298,6 +298,43 @@ FrameBuffer resize_bilinear(const ImageView& src, int dst_w, int dst_h) {
     return dst;
 }
 
+FrameBuffer resize_rgb_bilinear_alpha_nearest(const ImageView& src, int dst_w, int dst_h) {
+    FrameBuffer dst;
+    if (!src.valid() || dst_w <= 0 || dst_h <= 0)
+        return dst;
+    dst.allocate(dst_w, dst_h, 0);
+    const double sx = static_cast<double>(src.width) / dst_w;
+    const double sy = static_cast<double>(src.height) / dst_h;
+    for (int y = 0; y < dst_h; ++y) {
+        const double fy = (y + 0.5) * sy - 0.5;
+        const int iy = std::clamp(static_cast<int>(std::floor(fy)), 0, src.height - 1);
+        const int ny = std::min(iy + 1, src.height - 1);
+        const double wy = std::clamp(fy - iy, 0.0, 1.0);
+        const int ay = std::clamp(static_cast<int>(std::floor((y + 0.5) * sy)), 0, src.height - 1);
+        const std::uint32_t* r0 = src.pixels + static_cast<std::ptrdiff_t>(iy) * src.stride;
+        const std::uint32_t* r1 = src.pixels + static_cast<std::ptrdiff_t>(ny) * src.stride;
+        const std::uint32_t* ra = src.pixels + static_cast<std::ptrdiff_t>(ay) * src.stride;
+        std::uint32_t* out_row = dst.pixels.data() + static_cast<std::size_t>(y) * dst_w;
+        for (int x = 0; x < dst_w; ++x) {
+            const double fx = (x + 0.5) * sx - 0.5;
+            const int ix = std::clamp(static_cast<int>(std::floor(fx)), 0, src.width - 1);
+            const int nx = std::min(ix + 1, src.width - 1);
+            const double wx = std::clamp(fx - ix, 0.0, 1.0);
+            const int ax = std::clamp(static_cast<int>(std::floor((x + 0.5) * sx)), 0, src.width - 1);
+            const std::uint32_t p00 = r0[ix], p01 = r0[nx], p10 = r1[ix], p11 = r1[nx];
+            std::uint32_t res = ra[ax] & 0xFF000000u;
+            for (int s : {0, 8, 16}) {
+                const double top = ((p00 >> s) & 255u) * (1.0 - wx) + ((p01 >> s) & 255u) * wx;
+                const double bot = ((p10 >> s) & 255u) * (1.0 - wx) + ((p11 >> s) & 255u) * wx;
+                const unsigned v = static_cast<unsigned>(std::clamp(std::nearbyint(top * (1.0 - wy) + bot * wy), 0.0, 255.0));
+                res |= (v << s);
+            }
+            out_row[x] = res;
+        }
+    }
+    return dst;
+}
+
 namespace {
 
 struct PreparedNeedle {
@@ -450,69 +487,186 @@ MatchHit match_template_zncc_avx2(const ImageView& haystack, const ImageView& ne
     return hit;
 }
 
-namespace {
-
-FrameBuffer rotate_rgba_bilinear(const ImageView& src, double angle_deg) {
+FrameBuffer rotate_arrow_template(const ImageView& src, double angle_deg) {
     FrameBuffer dst;
-    dst.allocate(src.width, src.height, 0);
-    const double rad = -angle_deg * 3.14159265358979323846 / 180.0;
+    if (!src.valid())
+        return dst;
+
+    // Match upstream ArrowAngleMatcher template_center=(12, 12) on 24x30 -> normalized pivot (0.5, 0.4)
+    const double scx = src.width * 0.5;
+    const double scy = src.height * 0.4;
+    double max_r = 0.0;
+    const double corners[4][2] = {
+        {0.0, 0.0},
+        {static_cast<double>(src.width), 0.0},
+        {0.0, static_cast<double>(src.height)},
+        {static_cast<double>(src.width), static_cast<double>(src.height)},
+    };
+    for (const auto& c : corners)
+        max_r = std::max(max_r, std::hypot(c[0] - scx, c[1] - scy));
+
+    const int side = std::max({src.width, src.height, static_cast<int>(std::ceil(max_r * 2.0)) + 2});
+    FrameBuffer canvas;
+    canvas.allocate(side, side, 0);
+
+    // Preserve fractional phase of pivot so 0 deg lands on exact integer coordinates
+    const double dcx = std::floor(side * 0.5) + (scx - std::floor(scx));
+    const double dcy = std::floor(side * 0.5) + (scy - std::floor(scy));
+
+    const double rad = -angle_deg * (3.14159265358979323846 / 180.0);
     const double cs = std::cos(rad), sn = std::sin(rad);
-    const double cx = (src.width - 1) * 0.5, cy = (src.height - 1) * 0.5;
-    for (int y = 0; y < src.height; ++y) {
-        for (int x = 0; x < src.width; ++x) {
-            double dx = x - cx, dy = y - cy;
-            double sx = cs * dx - sn * dy + cx;
-            double sy = sn * dx + cs * dy + cy;
-            if (sx < 0.0 || sy < 0.0 || sx > src.width - 1 || sy > src.height - 1)
+
+    int min_x = side, min_y = side, max_x = -1, max_y = -1;
+    for (int y = 0; y < side; ++y) {
+        const double dy = (y + 0.5) - dcy;
+        for (int x = 0; x < side; ++x) {
+            const double dx = (x + 0.5) - dcx;
+            const double sx = cs * dx - sn * dy + scx - 0.5;
+            const double sy = sn * dx + cs * dy + scy - 0.5;
+
+            const int nax = static_cast<int>(std::llround(sx));
+            const int nay = static_cast<int>(std::llround(sy));
+            if (nax < 0 || nay < 0 || nax >= src.width || nay >= src.height)
                 continue;
-            int ix = static_cast<int>(std::floor(sx)), iy = static_cast<int>(std::floor(sy));
-            int nx = std::min(ix + 1, src.width - 1), ny = std::min(iy + 1, src.height - 1);
-            double wx = sx - ix, wy = sy - iy;
-            std::uint32_t p00 = src.pixels[iy * src.stride + ix], p01 = src.pixels[iy * src.stride + nx];
-            std::uint32_t p10 = src.pixels[ny * src.stride + ix], p11 = src.pixels[ny * src.stride + nx];
-            std::uint32_t out = 0;
-            for (int s : {0, 8, 16, 24}) {
-                double top = ((p00 >> s) & 255u) * (1.0 - wx) + ((p01 >> s) & 255u) * wx;
-                double bot = ((p10 >> s) & 255u) * (1.0 - wx) + ((p11 >> s) & 255u) * wx;
-                unsigned v = static_cast<unsigned>(std::clamp(std::nearbyint(top * (1.0 - wy) + bot * wy), 0.0, 255.0));
+
+            const unsigned alpha = (src.pixels[static_cast<std::ptrdiff_t>(nay) * src.stride + nax] >> 24) & 0xFFu;
+            if (alpha <= 8u)
+                continue;
+
+            const double csx = std::clamp(sx, 0.0, static_cast<double>(src.width - 1));
+            const double csy = std::clamp(sy, 0.0, static_cast<double>(src.height - 1));
+            const int ix = static_cast<int>(std::floor(csx));
+            const int iy = static_cast<int>(std::floor(csy));
+            const int nx = std::min(ix + 1, src.width - 1);
+            const int ny = std::min(iy + 1, src.height - 1);
+            const double wx = csx - ix;
+            const double wy = csy - iy;
+
+            const std::uint32_t p00 = src.pixels[static_cast<std::ptrdiff_t>(iy) * src.stride + ix];
+            const std::uint32_t p01 = src.pixels[static_cast<std::ptrdiff_t>(iy) * src.stride + nx];
+            const std::uint32_t p10 = src.pixels[static_cast<std::ptrdiff_t>(ny) * src.stride + ix];
+            const std::uint32_t p11 = src.pixels[static_cast<std::ptrdiff_t>(ny) * src.stride + nx];
+
+            std::uint32_t out = (alpha << 24);
+            for (int s : {0, 8, 16}) {
+                const double top = ((p00 >> s) & 255u) * (1.0 - wx) + ((p01 >> s) & 255u) * wx;
+                const double bot = ((p10 >> s) & 255u) * (1.0 - wx) + ((p11 >> s) & 255u) * wx;
+                const unsigned v = static_cast<unsigned>(std::clamp(std::nearbyint(top * (1.0 - wy) + bot * wy), 0.0, 255.0));
                 out |= (v << s);
             }
-            dst.pixels[static_cast<std::size_t>(y) * dst.width + x] = out;
+            canvas.pixels[static_cast<std::size_t>(y) * side + x] = out;
+            min_x = std::min(min_x, x);
+            min_y = std::min(min_y, y);
+            max_x = std::max(max_x, x);
+            max_y = std::max(max_y, y);
         }
+    }
+
+    if (max_x < min_x || max_y < min_y)
+        return canvas;
+
+    const int cw = max_x - min_x + 1;
+    const int ch = max_y - min_y + 1;
+    dst.allocate(cw, ch, 0);
+    for (int y = 0; y < ch; ++y) {
+        const auto* srow = canvas.pixels.data() + static_cast<std::size_t>(min_y + y) * side + min_x;
+        auto* drow = dst.pixels.data() + static_cast<std::size_t>(y) * cw;
+        std::copy_n(srow, cw, drow);
     }
     return dst;
 }
-
-} // namespace
 
 ArrowHeadingResult detect_arrow_heading(const ImageView& minimap_center, const ImageView& arrow_tpl, double min_score) {
     ArrowHeadingResult res;
     if (!minimap_center.valid() || !arrow_tpl.valid())
         return res;
-    if (minimap_center.width < arrow_tpl.width || minimap_center.height < arrow_tpl.height)
+    if (minimap_center.width < 4 || minimap_center.height < 4)
         return res;
 
-    double best_angle = 0.0;
+    std::vector<float> hay_luma(static_cast<std::size_t>(minimap_center.width) * minimap_center.height);
+    for (int y = 0; y < minimap_center.height; ++y) {
+        const auto* srow = minimap_center.pixels + static_cast<std::ptrdiff_t>(y) * minimap_center.stride;
+        float* drow = hay_luma.data() + static_cast<std::size_t>(y) * minimap_center.width;
+        for (int x = 0; x < minimap_center.width; ++x)
+            drow[x] = static_cast<float>(pixel_luma(srow[x]));
+    }
+
+    auto eval_angle = [&](double deg, int center_hint_x, int center_hint_y, int radius_px,
+                          int& out_cx, int& out_cy) -> double {
+        FrameBuffer rot = rotate_arrow_template(arrow_tpl, deg);
+        ImageView rv = rot.view();
+        if (!rv.valid())
+            return -1.0;
+        if (rv.width > minimap_center.width || rv.height > minimap_center.height) {
+            const int nw = std::min(rv.width, minimap_center.width);
+            const int nh = std::min(rv.height, minimap_center.height);
+            rv = rv.subview({(rv.width - nw) / 2, (rv.height - nh) / 2, nw, nh});
+        }
+        PreparedNeedle pn = prepare_needle(rv);
+        if (pn.norm <= 1e-5f)
+            return -1.0;
+
+        const int max_x = minimap_center.width - rv.width;
+        const int max_y = minimap_center.height - rv.height;
+        int x0 = 0, x1 = max_x, y0 = 0, y1 = max_y;
+        if (radius_px >= 0) {
+            const int est_x = center_hint_x - rv.width / 2;
+            const int est_y = center_hint_y - rv.height / 2;
+            x0 = std::clamp(est_x - radius_px, 0, max_x);
+            x1 = std::clamp(est_x + radius_px, 0, max_x);
+            y0 = std::clamp(est_y - radius_px, 0, max_y);
+            y1 = std::clamp(est_y + radius_px, 0, max_y);
+        }
+
+        double best = -1.0;
+        int bx = x0, by = y0;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                const double sc = zncc_at_avx2(hay_luma.data(), minimap_center.width, x, y, pn);
+                if (sc > best) {
+                    best = sc;
+                    bx = x;
+                    by = y;
+                }
+            }
+        }
+        out_cx = bx + rv.width / 2;
+        out_cy = by + rv.height / 2;
+        return best;
+    };
+
+    // Stage 1: Coarse search across 36 angles (10 deg step)
+    double best_coarse_angle = 0.0;
     double best_score = -1.0;
-    for (int deg = 0; deg < 360; deg += 15) {
-        FrameBuffer rot = rotate_rgba_bilinear(arrow_tpl, static_cast<double>(deg));
-        MatchHit hit = match_template_zncc_avx2(minimap_center, rot.view(), 0.0);
-        if (hit.score > best_score) {
-            best_score = hit.score;
-            best_angle = static_cast<double>(deg);
+    int coarse_cx = minimap_center.width / 2;
+    int coarse_cy = minimap_center.height / 2;
+
+    for (int deg = 0; deg < 360; deg += 10) {
+        int cx = 0, cy = 0;
+        const double sc = eval_angle(static_cast<double>(deg), 0, 0, -1, cx, cy);
+        if (sc > best_score) {
+            best_score = sc;
+            best_coarse_angle = static_cast<double>(deg);
+            coarse_cx = cx;
+            coarse_cy = cy;
         }
     }
 
-    const int center_deg = static_cast<int>(std::llround(best_angle));
-    for (int delta = -14; delta <= 14; ++delta) {
-        if (delta == 0)
-            continue;
-        int deg = (center_deg + delta + 360) % 360;
-        FrameBuffer rot = rotate_rgba_bilinear(arrow_tpl, static_cast<double>(deg));
-        MatchHit hit = match_template_zncc_avx2(minimap_center, rot.view(), 0.0);
-        if (hit.score > best_score) {
-            best_score = hit.score;
-            best_angle = static_cast<double>(deg);
+    double best_angle = best_coarse_angle;
+    if (best_score >= 0.30) {
+        // Stage 2: Fine search within +/- 10.0 deg at 0.5 deg step (with [0, 360) wrap)
+        for (int step = -20; step <= 20; ++step) {
+            if (step == 0)
+                continue;
+            double deg = std::fmod(best_coarse_angle + step * 0.5 + 360.0, 360.0);
+            if (deg < 0.0)
+                deg += 360.0;
+            int cx = 0, cy = 0;
+            const double sc = eval_angle(deg, coarse_cx, coarse_cy, 5, cx, cy);
+            if (sc > best_score) {
+                best_score = sc;
+                best_angle = deg;
+            }
         }
     }
 
@@ -669,6 +823,7 @@ bool TemplateBank::init(const PakArchive& pak) {
     metas_.clear();
     decoded_.clear();
     scaled_cache_.clear();
+    scaled_arrows_.clear();
 
     if (PakView av = pak.find("vision/arrow.png"); av.valid()) {
         wic_decode_memory(av.data, av.size, arrow_);
@@ -705,6 +860,7 @@ void TemplateBank::trim_cache() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     std::unordered_map<std::string, FrameBuffer>().swap(decoded_);
     std::unordered_map<std::string, FrameBuffer>().swap(scaled_cache_);
+    std::unordered_map<int, FrameBuffer>().swap(scaled_arrows_);
     _heapmin();
 }
 
@@ -722,6 +878,26 @@ const TemplateMeta* TemplateBank::meta(std::string_view name) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = metas_.find(std::string(name));
     return it != metas_.end() ? &it->second : nullptr;
+}
+
+const FrameBuffer* TemplateBank::arrow_image_for_width(int frame_width, int benchmark_width) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (arrow_.empty())
+        return nullptr;
+    if (frame_width <= 0 || benchmark_width <= 0 || frame_width == benchmark_width)
+        return &arrow_;
+    const double scale = static_cast<double>(frame_width) / static_cast<double>(benchmark_width);
+    const int sw = std::max(4, static_cast<int>(std::llround(arrow_.width * scale)));
+    const int sh = std::max(4, static_cast<int>(std::llround(arrow_.height * scale)));
+    if (sw == arrow_.width && sh == arrow_.height)
+        return &arrow_;
+    const int key = (sw << 16) | (sh & 0xFFFF);
+    if (scaled_arrows_.size() >= 12)
+        scaled_arrows_.clear();
+    auto it = scaled_arrows_.find(key);
+    if (it == scaled_arrows_.end())
+        it = scaled_arrows_.emplace(key, resize_rgb_bilinear_alpha_nearest(arrow_.view(), sw, sh)).first;
+    return &it->second;
 }
 
 const FrameBuffer* TemplateBank::get_image(std::string_view name) {

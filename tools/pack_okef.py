@@ -959,12 +959,13 @@ def build_pak(entries: dict[str, bytes], out_pak: Path) -> tuple[int, int, int]:
 
 
 def main():
+    _ROOT = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--skin-root", type=Path, default=Path(r"D:\items\project\github_project\ok-end-field-okscript3-skin"))
-    ap.add_argument("--upstream-root", type=Path, default=Path(r"D:\items\project\github_project\ok-end-field"))
-    ap.add_argument("--okap-root", type=Path, default=Path(r"D:\items\project\github_project\ok-ap-lite"))
-    ap.add_argument("--out-pak", type=Path, default=Path(r"D:\items\project\github_project\ok-ef-lite\dist\okef.pak"))
-    ap.add_argument("--out-audit", type=Path, default=Path(r"D:\items\project\github_project\ok-ef-lite\build\slim_audit.json"))
+    ap.add_argument("--skin-root", type=Path, default=_ROOT.parent / "ok-end-field-okscript3-skin")
+    ap.add_argument("--upstream-root", type=Path, default=_ROOT.parent / "ok-end-field")
+    ap.add_argument("--okap-root", type=Path, default=_ROOT.parent / "ok-ap-lite")
+    ap.add_argument("--out-pak", type=Path, default=_ROOT / "dist" / "okef.pak")
+    ap.add_argument("--out-audit", type=Path, default=_ROOT / "build" / "slim_audit.json")
     args = ap.parse_args()
 
     proj_dir = Path(__file__).resolve().parent.parent

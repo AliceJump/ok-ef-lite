@@ -4,15 +4,76 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Root = $PSScriptRoot
+$Root     = $PSScriptRoot
 $BuildDir = Join-Path $Root "build"
 $DistDir  = Join-Path $Root "dist"
 
 New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 
-$Py = "D:\items\project\github_project\ok-end-field-okscript3-skin\.venv\Scripts\python.exe"
+# Optional local machine toolchain overrides (gitignored build.local.ps1)
+$VcVars    = $env:OKEF_VCVARS
+$CvtresExe = $env:OKEF_CVTRES
+$Py        = $env:OKEF_PYTHON
+
+$LocalOverride = Join-Path $Root "build.local.ps1"
+if (Test-Path $LocalOverride) {
+    . $LocalOverride
+}
+
+function Resolve-VsInstallPath {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $p = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        if ($p -and (Test-Path $p)) { return ($p | Select-Object -First 1).Trim() }
+    }
+    foreach ($edition in @("Enterprise", "Professional", "Community", "BuildTools")) {
+        foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if (-not $base) { continue }
+            $cand = Join-Path $base "Microsoft Visual Studio\2022\$edition"
+            if (Test-Path (Join-Path $cand "VC\Auxiliary\Build\vcvars64.bat")) { return $cand }
+        }
+    }
+    return $null
+}
+
+$VsInstall = $null
+if (-not $VcVars -or -not (Test-Path $VcVars)) {
+    $VsInstall = Resolve-VsInstallPath
+    if ($VsInstall) {
+        $VcVars = Join-Path $VsInstall "VC\Auxiliary\Build\vcvars64.bat"
+    }
+}
+if (-not $VcVars -or -not (Test-Path $VcVars)) {
+    throw "Could not locate MSVC vcvars64.bat. Install Visual Studio 2022 C++ Build Tools or set `$env:OKEF_VCVARS / build.local.ps1."
+}
+
+if (-not $CvtresExe -or -not (Test-Path $CvtresExe)) {
+    if (-not $VsInstall) { $VsInstall = Resolve-VsInstallPath }
+    if ($VsInstall) {
+        $foundCvt = Get-ChildItem -Path (Join-Path $VsInstall "VC\Tools\MSVC") -Filter "cvtres.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "Hostx64\\x64\\cvtres\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($foundCvt) { $CvtresExe = $foundCvt.FullName }
+    }
+    if (-not $CvtresExe) {
+        $cmdCvt = Get-Command cvtres.exe -ErrorAction SilentlyContinue
+        if ($cmdCvt) { $CvtresExe = $cmdCvt.Source }
+    }
+}
+if (-not $CvtresExe -or -not (Test-Path $CvtresExe)) {
+    throw "Could not locate cvtres.exe. Set `$env:OKEF_CVTRES or configure build.local.ps1."
+}
+
 if ($PackAssets -or -not (Test-Path (Join-Path $DistDir "okef.pak"))) {
+    if (-not $Py -or -not (Test-Path $Py)) {
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($pyCmd) { $Py = $pyCmd.Source }
+    }
+    if (-not $Py) {
+        throw "Python is required when -PackAssets is specified or dist/okef.pak is missing."
+    }
     Write-Host "[1/4] Compiling hybrid Q4/Q8 lossless .oknn models & packing pure-user okef.pak..." -ForegroundColor Cyan
     & $Py (Join-Path $Root "tools\compile_oknn.py")
     if ($LASTEXITCODE -ne 0) { throw "compile_oknn.py failed" }
@@ -20,10 +81,8 @@ if ($PackAssets -or -not (Test-Path (Join-Path $DistDir "okef.pak"))) {
     if ($LASTEXITCODE -ne 0) { throw "pack_okef.py failed" }
 }
 
-$VcVars    = "D:\env_all\BuildTools\vcvars-winsdk-x64.cmd"
-$CvtresExe = "D:\env_all\BuildTools\VC\Tools\MSVC\14.44.35207\\bin\Hostx64\x64\cvtres.exe"
-$ResFile   = Join-Path $BuildDir "okef.res"
-$ResObj    = Join-Path $BuildDir "okef_res.obj"
+$ResFile = Join-Path $BuildDir "okef.res"
+$ResObj  = Join-Path $BuildDir "okef_res.obj"
 
 Write-Host "[2/4] Generating Win32 PerMonitorV2 + UTF-8 manifest & icon COFF object..." -ForegroundColor Cyan
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "tools\gen_res.ps1") `

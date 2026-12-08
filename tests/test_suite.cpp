@@ -178,9 +178,58 @@ int main() {
     EXPECT_TRUE(mhit.found && mhit.box.x == place_x && mhit.box.y == place_y && mhit.score > 0.98);
 
     const auto* arrow = tpl_bank.arrow_image();
-    EXPECT_TRUE(arrow && !arrow->empty());
+    EXPECT_TRUE(arrow && !arrow->empty() && arrow->width == 24 && arrow->height == 30);
     auto heading = okef::detect_arrow_heading(arrow->view(), arrow->view(), 0.60);
-    EXPECT_TRUE(heading.valid && (heading.angle_deg <= 2.0 || heading.angle_deg >= 358.0));
+    EXPECT_TRUE(heading.valid && (heading.angle_deg <= 1.0 || heading.angle_deg >= 359.0));
+
+    // Multi-resolution (720p, 900p, 1080p, 2K, 4K) 2-stage 0.5-deg rotated minimap arrow verification
+    {
+        struct ArrowResCase { int fw; int fh; double expected_deg; };
+        const ArrowResCase kCases[] = {
+            {1280,  720,   0.0},
+            {1280,  720, 142.0},
+            {1600,  900,  37.5},
+            {1920, 1080, 278.5},
+            {2560, 1440,  73.5},
+            {3840, 2160, 356.5},
+        };
+        for (const auto& rc : kCases) {
+            const auto* scaled_ar = tpl_bank.arrow_image_for_width(rc.fw, 2560);
+            EXPECT_TRUE(scaled_ar && !scaled_ar->empty());
+            okef::RectI mm_roi = okef::NormBox{215.0 / 2560.0 - 0.018, 222.0 / 1440.0 - 0.032, 0.036, 0.064}
+                                     .to_pixels(rc.fw, rc.fh);
+            okef::FrameBuffer mm_patch;
+            mm_patch.allocate(mm_roi.w, mm_roi.h, 0xFF242A2Eu);
+            for (int y = 0; y < mm_patch.height; ++y) {
+                for (int x = 0; x < mm_patch.width; ++x) {
+                    unsigned v = static_cast<unsigned>(32 + ((x * 7 + y * 13) % 18));
+                    mm_patch.pixels[static_cast<std::size_t>(y) * mm_patch.width + x] =
+                        0xFF000000u | (v << 16) | ((v + 4) << 8) | (v + 8);
+                }
+            }
+            okef::FrameBuffer gt_2k = okef::rotate_arrow_template(arrow->view(), rc.expected_deg);
+            const double sc = static_cast<double>(rc.fw) / 2560.0;
+            const int gw = std::max(4, static_cast<int>(std::llround(gt_2k.width * sc)));
+            const int gh = std::max(4, static_cast<int>(std::llround(gt_2k.height * sc)));
+            okef::FrameBuffer gt_scaled = (rc.fw == 2560)
+                                              ? gt_2k
+                                              : okef::resize_rgb_bilinear_alpha_nearest(gt_2k.view(), gw, gh);
+            const int ox = (mm_patch.width - gt_scaled.width) / 2;
+            const int oy = (mm_patch.height - gt_scaled.height) / 2;
+            for (int y = 0; y < gt_scaled.height; ++y) {
+                for (int x = 0; x < gt_scaled.width; ++x) {
+                    std::uint32_t spx = gt_scaled.pixels[static_cast<std::size_t>(y) * gt_scaled.width + x];
+                    unsigned a = (spx >> 24) & 0xFFu;
+                    if (a > 32u && (ox + x) >= 0 && (ox + x) < mm_patch.width && (oy + y) >= 0 && (oy + y) < mm_patch.height) {
+                        mm_patch.pixels[static_cast<std::size_t>(oy + y) * mm_patch.width + (ox + x)] = spx | 0xFF000000u;
+                    }
+                }
+            }
+            auto det = okef::detect_arrow_heading(mm_patch.view(), scaled_ar->view(), 0.60);
+            double ang_err = std::abs(okef::GridNavigationRunner::shortest_yaw_delta_deg(det.angle_deg, rc.expected_deg));
+            EXPECT_TRUE(det.valid && det.score >= 0.85 && ang_err <= 1.5);
+        }
+    }
     std::printf("[4/10] Vision AVX2: %zu reachable templates (52 orphans pruned), ZNCC=%lld us (score=%.4f)\n",
                 tpl_bank.names().size(), static_cast<long long>(zncc_us), mhit.score);
 

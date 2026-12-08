@@ -86,6 +86,8 @@ bool wic_encode_png_memory(const ImageView& img, std::vector<std::uint8_t>& out)
 
 // Image processing & AVX2 ZNCC matching
 FrameBuffer resize_bilinear(const ImageView& src, int dst_w, int dst_h);
+FrameBuffer resize_rgb_bilinear_alpha_nearest(const ImageView& src, int dst_w, int dst_h);
+FrameBuffer rotate_arrow_template(const ImageView& src, double angle_deg);
 MatchHit match_template_zncc_avx2(const ImageView& haystack, const ImageView& needle, double threshold = 0.75,
                                   RectI roi = {});
 ArrowHeadingResult detect_arrow_heading(const ImageView& minimap_center, const ImageView& arrow_tpl,
@@ -117,6 +119,7 @@ public:
     const TemplateMeta* meta(std::string_view name) const;
     const FrameBuffer* get_image(std::string_view name);
     const FrameBuffer* arrow_image() const noexcept { return arrow_.empty() ? nullptr : &arrow_; }
+    const FrameBuffer* arrow_image_for_width(int frame_width, int benchmark_width = 2560);
 
     MatchHit find_one(const ImageView& frame, std::string_view template_name, double threshold = 0.78,
                       bool use_default_roi = true, int roi_pad = 36);
@@ -131,6 +134,7 @@ private:
     std::unordered_map<std::string, TemplateMeta> metas_;
     std::unordered_map<std::string, FrameBuffer> decoded_;
     std::unordered_map<std::string, FrameBuffer> scaled_cache_;
+    std::unordered_map<int, FrameBuffer> scaled_arrows_;
     FrameBuffer arrow_;
 };
 

@@ -205,8 +205,9 @@ WorldPoseState WorldLocalizer::sample_pose(TaskContext& ctx, std::string_view fa
         return out;
 
     out.source = "visual_map";
-    if (const FrameBuffer* arrow = ctx.templates().arrow_image()) {
-        RectI mm_center = NormBox{0.072, 0.118, 0.045, 0.080}.to_pixels(fb.width, fb.height);
+    if (const FrameBuffer* arrow = ctx.templates().arrow_image_for_width(fb.width)) {
+        // Centered on upstream minimap arrow pivot (215 / 2560, 222 / 1440)
+        RectI mm_center = NormBox{215.0 / 2560.0 - 0.018, 222.0 / 1440.0 - 0.032, 0.036, 0.064}.to_pixels(fb.width, fb.height);
         auto hd = detect_arrow_heading(fb.view().subview(mm_center), arrow->view(), 0.55);
         if (hd.valid) {
             out.has_heading = true;
@@ -315,11 +316,11 @@ bool ZipLineRunner::try_board_and_ride_zipline(TaskContext& ctx, std::optional<d
 
     ctx.set_stage_banner("滑索导航 · 对准目标锚点并发射");
     if (target_bearing_deg.has_value()) {
-        if (const FrameBuffer* arrow = ctx.templates().arrow_image()) {
-            FrameBuffer fb;
-            if (ctx.capture(fb)) {
-                RectI mm_center = NormBox{0.072, 0.118, 0.045, 0.080}.to_pixels(fb.width, fb.height);
-                auto hd = detect_arrow_heading(fb.view().subview(mm_center), arrow->view(), 0.55);
+        FrameBuffer fb;
+        if (ctx.capture(fb) && !fb.empty()) {
+            if (const FrameBuffer* arrow = ctx.templates().arrow_image_for_width(fb.width)) {
+                RectI mm_center = NormBox{215.0 / 2560.0 - 0.018, 222.0 / 1440.0 - 0.032, 0.036, 0.064}.to_pixels(fb.width, fb.height);
+                auto hd = detect_arrow_heading(fb.view().subview(mm_center), arrow->view(), 0.60);
                 if (hd.valid) {
                     double delta = GridNavigationRunner::shortest_yaw_delta_deg(hd.angle_deg, *target_bearing_deg);
                     ctx.device().rotate_camera_yaw(delta);

@@ -44,7 +44,7 @@ def find_okef_hwnd():
     hwnd = user32.FindWindowW("OkEfEndfieldTacticalMainWnd", None)
     return hwnd
 
-root = pathlib.Path(r"D:\items\project\github_project\ok-ef-lite")
+root = pathlib.Path(__file__).resolve().parent.parent
 old_h = find_okef_hwnd()
 if old_h:
     user32.PostMessageW(old_h, 0x0010, 0, 0)
