@@ -14,6 +14,10 @@
 
 > **免责声明**：本软件为开源外部视觉辅助工具，仅通过操作系统标准窗口图形捕获（WGC / PrintWindow / BitBlt）与键鼠消息接口交互，**不读取、不注入、不修改任何游戏进程内存或游戏文件**。请遵守游戏服务条款并自行承担使用风险。
 
+![OK-EF Lite 战术控制台全景动态交互](docs/gifs/hero-overview-tour.gif)
+
+> 纯原生 Direct2D 1.3 + DirectWrite 实时渲染实机录制（零 Qt / WebEngine 依赖）—— 完整色彩规范、动态交互拆解与六大工作区高清图鉴详见 [**`docs/UI_GUIDE.md`**](docs/UI_GUIDE.md)。
+
 ## 快速开始
 
 1. 前往 [**Releases 页面**](https://github.com/AliceJump/ok-ef-lite/releases/latest) 下载 `ok-ef-lite-v0.3.0-win-x64.zip` 并解压至任意纯英文或中文路径。
@@ -30,30 +34,75 @@
 | 神经网络推理引擎 | OpenVINO (~320 MB) + ONNXRuntime (~145 MB) | **内置零依赖 AVX2 `OknnEngine` + `10.25 MiB` `OKAPNL01` 模型（YOLOv8 Q4 `4.19 MiB` + PP-OCR `det`/`rec` Q8 零损 `1.73 MiB` + `4.32 MiB`）** |
 | 业务覆盖范围 | 35 项用户业务任务 + 21 项内部开发标定脚本 | **35/35 项纯用户业务任务与大世界触发器 100% C++20 原生状态机闭环（零开发调试冗余）** |
 
+## 界面设计与动态交互预览
+
+`ok-ef-lite` 基于系统原生 Direct2D 1.3、DirectWrite 内存字体加载器（直接从 `okef.pak` 内存映射读取 `Saira.ttf`，零磁盘释放）与 Windows 11 DWM 无边框阴影框架，1:1 复刻了 **Endfield Tactical UI** 的三色顶栏条（`#FF00F0` / `#FFFA00` / `#00FFA2`）、右下 `45°` 矢量切角图元、地形等高线暗纹及全套高帧率微交互（详见 [**界面与动态交互完整图鉴**](docs/UI_GUIDE.md)）：
+
+### 1. `280ms` 信号黄贝塞尔擦除 · `[👁]` 悬浮参数树 · `520px` 战术参数抽屉
+
+按钮悬停采用 `cubic-bezier(0.7, 0.0, 0.2, 1.0)` 双裁剪层实时反转底色与文字色；悬停任务行右侧 `[👁]` 即时浮出 `256px` 条件参数概览树；点击「`调整参数`」或「`一条龙设置`」从右侧滑出 `520px` 独立滚动抽屉，支持 `ESC`/遮罩收起与原子落盘 Toast 反馈：
+
+![日常一条龙流水线与战术抽屉动态交互](docs/gifs/daily-pipeline-drawer.gif)
+
+### 2. 实时条件轮换 `AST` 模态构建器与浮动战斗决策监视窗
+
+在 `03 · OPERATIONS → AUTO · 自动战斗` 中可视化编排 `ATOM / ALL / ANY / NOT` 实时条件语法树（`link`、`ult1~4`、`skill>=1.0~3.0`），并可呼出 `380×330` 置顶无边框 **实时战斗决策窗口** 监看三段技能槽位、终结技/连携就绪态与动作时间线：
+
+![战斗条件轮换 AST 编辑器与实时战斗决策窗口](docs/gifs/combat-ast-and-hud.gif)
+
+### 3. 免重启深浅双色主题热切 · 顶栏连接胶囊菜单 · 侧栏响应式折叠 (`212px ↔ 48px`)
+
+顶栏连接胶囊一键导出脱敏诊断包或全部配置快照（`okef_configs_backup.json`）；支持 `Dark (#2D2D2B)` / `Light (#F4F4F2)` 零重启换肤，以及手动或窗口宽度 `< 1008px` 时自动折叠为 `48px` 数字战术窄轨：
+
+![深浅主题热切、连接胶囊菜单与侧栏折叠交互](docs/gifs/theme-responsive-popover.gif)
+
+<details>
+<summary><b>展开查看全部六大战术工作区 1440×900 高清实机截图（<code>01 · SYSTEM</code> ~ <code>06 · PLUGINS</code>）</b></summary>
+
+<br>
+
+| `01 · SYSTEM`（`CAPTURE` 16:9 窗口锁定与基础选项） | `01 · SYSTEM`（`ACCOUNTS` 掩码手机号多账号与单账号覆写） |
+| --- | --- |
+| ![01 SYSTEM CAPTURE](docs/screenshots/ws01-system-capture.png) | ![01 SYSTEM ACCOUNTS](docs/screenshots/ws01-system-accounts.png) |
+
+| `02 · DAILY`（深色战术主题 · 日常检查点卡片与双格策略标签） | `03 · OPERATIONS`（浅色战术主题 `#F4F4F2` · 大世界实时触发器） |
+| --- | --- |
+| ![02 DAILY MATRIX DARK](docs/screenshots/ws02-daily-matrix-dark.png) | ![03 OPERATIONS LIGHT](docs/screenshots/ws03-operations-light.png) |
+
+| `04 · AUTOMATION`（计划任务与自定义键鼠/导航宏脚本） | `05 · LOGS & DIAG`（`okef.pak` CRC32 校验与 SHA-256 脱敏诊断导出） |
+| --- | --- |
+| ![04 AUTOMATION SCRIPTS](docs/screenshots/ws04-automation-scripts.png) | ![05 LOGS AND DIAG](docs/screenshots/ws05-logs-diagnostics.png) |
+
+| `06 · PLUGINS`（JSON 扩展插件清单零重启挂载与独立开关） | 完整视觉规范与录制复现说明 |
+| --- | --- |
+| ![06 PLUGINS](docs/screenshots/ws06-plugins.png) | 详见 [**`docs/UI_GUIDE.md`**](docs/UI_GUIDE.md)，可通过 `python .\tools\record_demo.py` 在隔离沙盒目录重新渲染全部实机截图与动图。 |
+
+</details>
+
 ## 全量原生功能矩阵（35 项纯用户任务 + 六大战术工作区）
 
 1. **`01 · SYSTEM`（系统与环境）**
    - `CAPTURE` 窗口捕获探测（Windows Graphics Capture D3D11 直捕 / `PrintWindow` 后台渲染 / `BitBlt` 桌面捕获）
-   - `GLOBAL` 8 项全局配置（基础选项、战斗排轴、按键映射、动作间隔、地区建设、全局导航网格、视觉与世界定位）
+   - `GLOBAL` 全局配置子面板（战斗排轴、按键映射、动作间隔、地区建设、全局导航网格、视觉与世界定位）
    - `ACCOUNTS` 多账号手机号注册表（支持前 3 后 4 掩码手机号行匹配切号、单账号参数差异覆写、森空岛官方地图 `content` 滑索同步）
-   - `NOTICE` SMTP 任务完成通知与脱敏附件、`SETTINGS` 深浅双色战术主题与多语言（简/繁/英/日）实时热切换
+   - `NOTICE` SMTP 任务完成通知与脱敏附件、`SETTINGS` 深浅双色战术主题与多语言（简/繁/英/日）实时热切换、`ABOUT` 原生架构指标与社区入口
 2. **`02 · DAILY`（日常一条龙流水线 · 20 项子任务编排）**
    - `DIJIANG` 帝江号：`LiaisonGiftTask`（联络站送礼）、`BoatOrganizeTask`（帝江号自动排班）、`BoatHarvestTask`（帝江号制造与线索收菜）
    - `COMBAT` 战斗日常：`DailyBattleTask`（日常清体力副本与理智药剂策略）、`DemoBattleTask`（干员试用关卡）、`DailyYingTuoTask`（日常影拓丰碑）、`DailyWarEchoTask`（日常战争回响）
    - `REWARDS` 奖励领取：`DailyRewardTask`（日常活跃奖励）、`ActivityRewardTask`（限时活动奖励）
    - `OTHERS` 领地与基建：`MailTask`（邮件收取）、`MatrixCleanTask`（基质自动化清理）、`DeliverySendTask`（运送委托领酬与转交）、`RegionalBuildTask`（据点货组兑换 + 弹性物资好友套利）、`EnvironmentMonitoringPhotoTask`（28 条武陵环境监测路线传送 + 3D 网格导航 + 工具轮盘自动对焦拍照）、`CraftWeaponTask`（武器基质合成）、`CreditCollectTask` / `CreditShopTask`（信用点收取与商店兑换）、`FarmRelatedTask`（畜牧与武陵城农田一键收种）、`DailyDeliveryTask`（日常运送委托）、`HomePointTask`（返回安全锚点）
-   - 交互体验：支持 520px 右侧滑出参数抽屉、250px 参数概要悬浮预览窗与 7 分组一条龙启停编排
+   - 交互体验：支持 `520px` 右侧滑出参数抽屉、`256px` 参数概要悬浮预览窗与 7 分组一条龙启停编排
 3. **`03 · OPERATIONS`（业务、副本与大世界触发器）**
    - `WORLD` 大世界实时触发器：`AutoCombatTask`（自动战斗）、`AutoPickTask`（白名单 + 黑名单野外自动拾取）、`AutoInteractionTask`（自动剧情跳过与交互）、`ItemNavigatorTask`（3D 物品罗盘方位/高度差置顶覆盖层 + 按住按键自动标记已收集）
-   - `AUTO` 战术战斗调度器：内置伤害基线自动排轴、固定动作序列与 `RotationAst` 实时条件语法树模态编辑器（支持 `4K` 归一技能点槽位采样、连携/终结技高亮检测与 YOLOv8 `battle_end` 结算识别）
+   - `AUTO` 战术战斗调度器：内置伤害基线自动排轴、固定动作序列、`RotationAstModal` 实时条件语法树模态编辑器与 `CombatDecisionWindow` 浮动战斗决策监视窗（支持 `4K` 归一技能点槽位采样、连携/终结技高亮检测与 YOLOv8 `battle_end` 结算识别）
    - `DUNGEON` 独立副本：`BattleTask`、`YingTuoTask`、`WarEchoTask`、`BaiQuArenaTask`（白区竞技场卡片计数与周期挑战）、`DemoDrawTask`
    - `OTHERS` 独立收尾工具：`DeliveryTask`（支持多账号轮询送货）、`TakeDeliveryTask`（武陵高价值调度券双模抢单，支持 `7.31万~16.3万` 模板 + OCR 向上取整校验与 `5.6s` 刷新冷却）、`WarehouseTransferTask`、`MatrixCleanOnceTask`、`TestStartGame`
 4. **`04 · AUTOMATION`（自动化调度）**
-   - `SCHEDULE` Windows 计划任务注册、`SCRIPTS` 自定义键鼠宏、`TEMPLATES` 245 项预裁剪模板可视化检索与实时窗口 ZNCC 匹配置信度测试
+   - `SCHEDULE` Windows 系统计划任务注册与管理（定时无人值守执行 `ok-ef-lite.exe -t DailyTask -e`）、`SCRIPTS` 自定义 JSON 键鼠与视觉导航宏脚本执行器
 5. **`05 · LOGS & DIAG`（日志与诊断）**
-   - `LOGS` 实时结构化运行日志、`DIAGNOSIS` 左下角 UID 自动隐私遮罩与 SHA-256 脱敏诊断包导出、`CACHE` 模板缓存与神经网络权重工作集一键释放
+   - `LOGS` 实时分级着色运行日志、`DIAGNOSIS` 左下角 UID 自动隐私遮罩与 SHA-256 脱敏诊断包导出、`CACHE` 局内战术覆盖层（`OK-EF · UID SHIELD`）开关、`okef.pak` 267 项资产 CRC32 校验与神经网络权重工作集一键释放
 6. **`06 · PLUGINS`（插件扩展）**
-   - `PLUGINS` JSON 扩展清单热加载与独立启停开关
+   - `PLUGINS` JSON 扩展清单零重启热加载与独立启停开关
 
 ## 动态分辨率与多 DPI 自适应机制
 
@@ -67,7 +116,7 @@
 环境要求：Windows 10/11 x64，安装 **Visual Studio 2022**（或 **C++ Build Tools**，含 Windows 10/11 SDK 与 MSVC v143 x64 工具链）。仓库内已附带打包完毕的 `dist/okef.pak` 与 `dist/models/*.oknn`，克隆后无需安装 Python 即可直接编译 C++ 主程序与单元测试套件：
 
 ```powershell
-# 自动通过 vswhere 定位 MSVC 工具链，编译 ok-ef-lite.exe 并运行 157 项原生断言与无头 UI 渲染测试
+# 自动通过 vswhere 定位 MSVC 工具链，编译 ok-ef-lite.exe 并运行原生断言与无头 UI 渲染测试
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Test
 
 # 启动 GUI 战术控制台
