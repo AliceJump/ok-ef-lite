@@ -155,13 +155,15 @@ bool MainWindow::create_and_show(HINSTANCE hinst, int cmd_show) {
     const bool is_dark = (basic.get("界面主题").as_string() != "Light");
     pal_ = is_dark ? EndfieldPalette::dark() : EndfieldPalette::light();
 
+    HICON hIconLg = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
+    HICON hIconSm = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
     WNDCLASSEXW wc{sizeof(wc)};
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(hinst, MAKEINTRESOURCEW(101));
-    wc.hIconSm = wc.hIcon;
+    wc.hIcon = hIconLg ? hIconLg : LoadIconW(hinst, MAKEINTRESOURCEW(101));
+    wc.hIconSm = hIconSm ? hIconSm : wc.hIcon;
     wc.lpszClassName = L"OkEfEndfieldTacticalMainWnd";
     RegisterClassExW(&wc);
 
@@ -183,6 +185,8 @@ bool MainWindow::create_and_show(HINSTANCE hinst, int cmd_show) {
         nullptr, nullptr, hinst, this);
     if (!hwnd_)
         return false;
+    if (wc.hIcon) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
+    if (wc.hIconSm) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
 
     // Enable native Windows 11 DWM border shadow & dark caption frame
     MARGINS margins{1, 1, 1, 1};
@@ -238,7 +242,9 @@ void MainWindow::setup_tray_icon(bool add) {
     }
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kMsgTrayIcon;
-    nid.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
+    nid.hIcon = static_cast<HICON>(LoadImageW(hinst_, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
+    if (!nid.hIcon)
+        nid.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
     if (!nid.hIcon)
         nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy_s(nid.szTip, L"OK-EF Lite · 明日方舟：终末地战术控制台");
@@ -2082,6 +2088,8 @@ bool MainWindow::prompt_inline_text_modal(const std::wstring& title, const std::
             return DefWindowProcW(h, m, wp, lp);
         };
         wc.hInstance = hinst_;
+        wc.hIcon = static_cast<HICON>(LoadImageW(hinst_, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
+        wc.hIconSm = static_cast<HICON>(LoadImageW(hinst_, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         wc.lpszClassName = L"OkEfInlinePromptModal";

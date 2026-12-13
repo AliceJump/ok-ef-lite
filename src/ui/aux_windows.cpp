@@ -624,6 +624,8 @@ bool RotationAstModal::edit_modal(HINSTANCE hinst, HWND parent, D2DResources& d2
         WNDCLASSEXW wc{sizeof(wc)};
         wc.lpfnWndProc = ast_modal_proc;
         wc.hInstance = hinst;
+        wc.hIcon = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
+        wc.hIconSm = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = L"OkEfRotationAstModalWnd";
         RegisterClassExW(&wc);
